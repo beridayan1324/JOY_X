@@ -6,6 +6,7 @@ Loads permissions, dispatches tool calls, logs actions
 import os
 import json
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any
@@ -14,6 +15,7 @@ from dotenv import load_dotenv
 from tools.filesystem import FilesystemTool
 from tools.git_tools import GitTool
 from tools.web_tools import WebTool
+from tools.system_tools import SystemTool # IMPORT NEW TOOL
 
 # Configure logging
 LOG_DIR = Path("logs")
@@ -41,6 +43,8 @@ You MUST respond ONLY with valid JSON in this exact format:
 }
 
 Available tools:
+- chat: args: {message}
+- get_system_info: args: {} <-- USE THIS TO CHECK PATHS AND USERNAME
 - read_file: args: {path}
 - create_file: args: {path, content, overwrite}
 - list_dir: args: {path}
@@ -54,12 +58,9 @@ Available tools:
 
 Rules:
 - You may ONLY use these tools
-- You may NOT invent new tools
-- You may NOT execute arbitrary commands
-- If a request is unsafe or impossible, use the "error" tool
+- If the user asks for Python version or OS info, use get_system_info
 - ALWAYS return valid JSON
-
-Do NOT include any explanation outside the JSON."""
+- Do NOT include any explanation outside the JSON."""
 
     def __init__(self, permissions_path: str = "permissions.json"):
         load_dotenv()
@@ -72,9 +73,12 @@ Do NOT include any explanation outside the JSON."""
         self.fs_tool = FilesystemTool(self.permissions)
         self.git_tool = GitTool(self.permissions)
         self.web_tool = WebTool(self.permissions)
+        self.sys_tool = SystemTool() # INITIALIZE SYSTEM TOOL
         
         # Tool registry
         self.tools = {
+            'chat': self._chat_handler,
+            'get_system_info': self.sys_tool.get_system_info, # REGISTER SYSTEM TOOL
             'read_file': self.fs_tool.read_file,
             'create_file': self.fs_tool.create_file,
             'list_dir': self.fs_tool.list_dir,
@@ -95,14 +99,20 @@ Do NOT include any explanation outside the JSON."""
             "success": False,
             "error": message
         }
+
+    def _chat_handler(self, message: str) -> Dict[str, Any]:
+        """Handle general conversation responses"""
+        return {
+            "success": True,
+            "response": message
+        }
     
     def _call_llm(self, user_input: str) -> Dict[str, Any]:
         import requests
         """
         Call the local GPT4All API server with robust error handling.
         """
-        # 1. VERIFY THIS NAME: Must match the name at the top of your GPT4All GUI
-        model_name = "incomplete-Meta-Llama-3-8B-Instruct.Q4_0.gguf" 
+        model_name = "Meta-Llama-3-8B-Instruct.Q4_0.gguf" 
 
         url = "http://localhost:4891/v1/chat/completions"
         
@@ -113,35 +123,29 @@ Do NOT include any explanation outside the JSON."""
                 {"role": "user", "content": user_input}
             ],
             "temperature": 0.1,
-            "max_tokens": 512  # Prevents the truncation you saw
+            "max_tokens": 512
         }
 
         try:
-            response = requests.post(url, json=payload, timeout=120)
+            response = requests.post(url, json=payload, timeout=180)
             response.raise_for_status()
 
             data = response.json()
             llm_text = data['choices'][0]['message']['content'].strip()
 
-            # Clean up Markdown (sometimes models wrap JSON in ```json blocks)
-            if "```" in llm_text:
-                llm_text = llm_text.split("```")[1]
-                if llm_text.startswith("json"):
-                    llm_text = llm_text[4:].strip()
+            json_match = re.search(r'\{.*\}', llm_text, re.DOTALL)
+            if json_match:
+                llm_text = json_match.group(0)
 
-            # Attempt to parse
             try:
                 parsed = json.loads(llm_text)
-                # Ensure it has the expected structure
                 if "tool" in parsed:
                     return parsed
                 else:
-                    # If it's valid JSON but wrong format, wrap it as an error
-                    return {"tool": "error", "args": {"message": f"Unexpected JSON: {llm_text}"}}
+                    return {"tool": "error", "args": {"message": f"Unexpected JSON format: {llm_text}"}}
             
             except json.JSONDecodeError:
-                # Fallback: If AI just sent plain text, treat it as an error tool call
-                return {"tool": "error", "args": {"message": f"AI said: {llm_text}"}}
+                return {"tool": "chat", "args": {"message": llm_text}}
 
         except Exception as e:
             return {"tool": "error", "args": {"message": f"API Error: {str(e)}"}}
@@ -157,7 +161,11 @@ Do NOT include any explanation outside the JSON."""
         
         try:
             tool_func = self.tools[tool_name]
-            result = tool_func(**args)
+            # Handle tools with no arguments
+            if not args:
+                result = tool_func()
+            else:
+                result = tool_func(**args)
             return result
         except Exception as e:
             logger.error(f"Tool execution error: {e}")
@@ -184,10 +192,9 @@ Do NOT include any explanation outside the JSON."""
     def run_repl(self):
         """Run the agent REPL"""
         print("=" * 60)
-        print("AI Agent REPL - Phase 1")
+        print("AI Agent REPL - Phase 1 (System Tools Enabled)")
         print("Type 'quit' or 'exit' to stop")
         print("=" * 60)
-        print()
         
         while True:
             try:
@@ -200,26 +207,21 @@ Do NOT include any explanation outside the JSON."""
                 if not user_input:
                     continue
                 
-                # Call LLM to get tool selection
                 print("\n[LLM Processing...]")
                 llm_response = self._call_llm(user_input)
                 
-                # Parse LLM response
                 tool_name = llm_response.get("tool")
                 args = llm_response.get("args", {})
                 
                 print(f"[Tool Selected]: {tool_name}")
                 print(f"[Arguments]: {json.dumps(args, indent=2)}")
                 
-                # Execute tool
                 result = self.execute_tool(tool_name, args)
                 
-                # Display result
                 print(f"\n[Result]:")
                 print(json.dumps(result, indent=2))
                 print()
                 
-                # Log action
                 self.log_action(user_input, tool_name, args, result)
                 
             except KeyboardInterrupt:
