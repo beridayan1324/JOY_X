@@ -99,11 +99,10 @@ Do NOT include any explanation outside the JSON."""
     def _call_llm(self, user_input: str) -> Dict[str, Any]:
         import requests
         """
-        Call the local GPT4All API server (OpenAI-compatible)
+        Call the local GPT4All API server with robust error handling.
         """
-        # IMPORTANT: Replace this with the exact filename of the model 
-        # you see at the top of your GPT4All GUI
-        model_name = "qwen2.5-coder-7b-instruct-q4_0.gguf" 
+        # 1. VERIFY THIS NAME: Must match the name at the top of your GPT4All GUI
+        model_name = "incomplete-Meta-Llama-3-8B-Instruct.Q4_0.gguf" 
 
         url = "http://localhost:4891/v1/chat/completions"
         
@@ -113,34 +112,39 @@ Do NOT include any explanation outside the JSON."""
                 {"role": "system", "content": self.SYSTEM_PROMPT},
                 {"role": "user", "content": user_input}
             ],
-            "temperature": 0.1,  # Low temperature is better for JSON/tool calls
+            "temperature": 0.1,
+            "max_tokens": 512  # Prevents the truncation you saw
         }
 
         try:
-            response = requests.post(url, json=payload, timeout=180)
+            response = requests.post(url, json=payload, timeout=120)
             response.raise_for_status()
 
             data = response.json()
-            # GPT4All returns the text in choices[0].message.content
             llm_text = data['choices'][0]['message']['content'].strip()
 
-            # Clean up Markdown formatting (```json ... ```) if the model adds it
+            # Clean up Markdown (sometimes models wrap JSON in ```json blocks)
             if "```" in llm_text:
-                # Extracts content between triple backticks
                 llm_text = llm_text.split("```")[1]
                 if llm_text.startswith("json"):
                     llm_text = llm_text[4:].strip()
+
+            # Attempt to parse
+            try:
+                parsed = json.loads(llm_text)
+                # Ensure it has the expected structure
+                if "tool" in parsed:
+                    return parsed
                 else:
-                    llm_text = llm_text.strip()
+                    # If it's valid JSON but wrong format, wrap it as an error
+                    return {"tool": "error", "args": {"message": f"Unexpected JSON: {llm_text}"}}
+            
+            except json.JSONDecodeError:
+                # Fallback: If AI just sent plain text, treat it as an error tool call
+                return {"tool": "error", "args": {"message": f"AI said: {llm_text}"}}
 
-            return json.loads(llm_text)
-
-        except requests.exceptions.RequestException as e:
-            return {"tool": "error", "args": {"message": f"Connection error: {str(e)}"}}
-        except (json.JSONDecodeError, KeyError, IndexError) as e:
-            return {"tool": "error", "args": {"message": f"Failed to parse LLM response: {llm_text}"}}
         except Exception as e:
-            return {"tool": "error", "args": {"message": f"Unexpected error: {str(e)}"}}
+            return {"tool": "error", "args": {"message": f"API Error: {str(e)}"}}
         
 
     def execute_tool(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
