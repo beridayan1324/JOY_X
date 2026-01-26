@@ -1,0 +1,20 @@
+{
+  "allowed_base_dirs": [
+    "C:\\Users\\berid\\Downloads",
+    "C:\\coding_stuff\\JOY_X"
+  ],
+  "max_file_size_kb": 1024,
+  "allowed_git_repos": [
+    "C:\\coding_stuff\\JOY_X\\git_repo"
+  ],
+  "allowed_domains": [
+    "python.org",
+    "docs.python.org",
+    "example.com",
+    "stackoverflow.com",
+    "wikipedia.org",
+    "html.duckduckgo.com"
+  ],
+  "max_http_requests_per_run": 10,
+  "user_agent": "AI-Agent/1.0 (Educational Purpose)"
+}
