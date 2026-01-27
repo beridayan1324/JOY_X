@@ -5,7 +5,8 @@
   ],
   "max_file_size_kb": 1024,
   "allowed_git_repos": [
-    "C:\\coding_stuff\\JOY_X\\git_repo"
+    "C:\\coding_stuff\\JOY_X\\git_repo",
+    "C:\\coding\\JOY_X\\test"
   ],
   "allowed_domains": [
     "python.org",
