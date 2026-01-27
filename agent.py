@@ -5,6 +5,7 @@ Features:
 - Memory (Chat History)
 - Smart JSON Editing (No more broken configs)
 - Surgical Text Editing (Find & Replace for code)
+- Full Git Workflow (Init, Add, Commit, Push)
 """
 import os
 import json
@@ -64,9 +65,11 @@ Available tools:
     * action="remove": Deletes a key.
 
 # GIT
+- git_init: {repo_path} (Use this to start a new repository)
 - git_status: {repo_path}
+- git_add: {repo_path, files} (Stage files for commit. 'files' can be a list or ["."])
+- git_commit: {repo_path, message} (Only works if files are staged first!)
 - git_pull: {repo_path}
-- git_commit: {repo_path, message}
 - git_push: {repo_path, confirmed}
 
 # WEB
@@ -82,8 +85,9 @@ RULES:
 1. **Choose the Right Tool**: 
    - Modifying `permissions.json`? Use `edit_json`.
    - Modifying a Python script? Use `edit_file` with `replace`.
-2. **Safety**: Never use `create_file` to edit an existing file unless you intend to wipe it.
-3. **Format**: Output ONLY JSON.
+2. **Git Workflow**: You MUST use `git_add` before calling `git_commit`.
+3. **Safety**: Never use `create_file` to edit an existing file unless you intend to wipe it.
+4. **Format**: Output ONLY JSON.
 """
 
     def __init__(self):
@@ -117,7 +121,6 @@ RULES:
         url = "http://10.0.0.14:54321/v1/chat/completions"
         model_name = "Meta-Llama-3-8B-Instruct.Q4_0.gguf" 
         
-        # Context Window Management (System + Last 10 turns)
         if len(self.messages) > 12:
             self.messages = [self.messages[0]] + self.messages[-10:]
 
@@ -134,11 +137,8 @@ RULES:
             
             data = response.json()
             llm_text = data['choices'][0]['message']['content'].strip()
-            
-            # Save Assistant Response to Memory
             self.messages.append({"role": "assistant", "content": llm_text})
 
-            # JSON Parsing
             start_index = llm_text.find('{')
             if start_index != -1:
                 try:
@@ -149,7 +149,6 @@ RULES:
                     pass
             
             return {"tool": "chat", "args": {"message": llm_text}}
-
         except Exception as e:
             return {"tool": "error", "args": {"message": f"API Error: {str(e)}"}}
 
@@ -159,8 +158,8 @@ RULES:
             # --- FILESYSTEM TOOLS ---
             if tool_name == "read_file": return self.fs_tool.read_file(**args)
             elif tool_name == "create_file": return self.fs_tool.create_file(**args)
-            elif tool_name == "edit_file": return self.fs_tool.edit_file(**args)   # For Text/Code
-            elif tool_name == "edit_json": return self.fs_tool.edit_json(**args)   # For Configs
+            elif tool_name == "edit_file": return self.fs_tool.edit_file(**args)
+            elif tool_name == "edit_json": return self.fs_tool.edit_json(**args)
             elif tool_name == "list_dir": 
                 if "path" not in args: args["path"] = "."
                 return self.fs_tool.list_dir(**args)
@@ -169,9 +168,11 @@ RULES:
             elif tool_name == "delete_item": return self.fs_tool.delete_item(**args)
             
             # --- GIT TOOLS ---
+            elif tool_name == "git_init": return self.git_tool.git_init(**args)
             elif tool_name == "git_status": 
                 if "repo_path" not in args: args["repo_path"] = "."
                 return self.git_tool.git_status(**args)
+            elif tool_name == "git_add": return self.git_tool.git_add(**args) # Added mapping
             elif tool_name == "git_pull": return self.git_tool.git_pull(**args)
             elif tool_name == "git_commit": return self.git_tool.git_commit(**args)
             elif tool_name == "git_push": return self.git_tool.git_push(**args)
@@ -196,7 +197,6 @@ RULES:
             
             elif tool_name == "chat": return {"response": args.get("message")}
             elif tool_name == "error": return {"error": args.get("message")}
-            
             else: return {"error": f"Unknown tool: {tool_name}"}
 
         except Exception as e:
@@ -217,9 +217,7 @@ RULES:
                     continue
                 if not user_input: continue
                 
-                # 1. Add User Input to Memory
                 self.messages.append({"role": "user", "content": user_input})
-                
                 print("\n[Thinking...]")
                 llm_response = self._call_llm()
                 
@@ -232,13 +230,10 @@ RULES:
                 if tool_name != "chat":
                     print(f"[Args]: {json.dumps(args, indent=2)}")
                 
-                # 2. Execute Tool
                 result = self.execute_tool(tool_name, args)
-                
                 print(f"\n[Result]:")
                 print(json.dumps(result, indent=2))
                 
-                # 3. Add Result to Memory
                 self.messages.append({
                     "role": "user", 
                     "content": f"Tool '{tool_name}' output: {json.dumps(result)}"
