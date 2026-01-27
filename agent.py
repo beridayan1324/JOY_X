@@ -41,6 +41,21 @@ logger = logging.getLogger(__name__)
 class AIAgent:
     """Secure AI Agent with Memory and Specialized Editing Tools"""
     
+    # Available text-only models for cycling
+    AVAILABLE_MODELS = [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-exp-1206",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-pro-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3-pro-preview",
+    ]
+    
     SYSTEM_PROMPT = """You are an advanced AI assistant with TOOLS and MEMORY.
 
 You MUST respond ONLY with valid JSON in this exact format:
@@ -111,14 +126,19 @@ Available tools:
 # TASK MANAGEMENT
 - slice_task: {task_description} (Break complex task into numbered subtasks for execution)
 
+# USER INTERACTION
+- chat: {message, question} (Ask user for input, provide information, or explain what you need)
+
 RULES:
 1. **ALWAYS USE slice_task FIRST for multi-step tasks** - This is the highest priority rule.
-2. **Choose the Right Tool**: 
+2. **Ask for Missing Information**: If you need user input to proceed (e.g., repository URL, API keys, configuration), use `chat` to ask clearly and specifically.
+   * Example: {"tool": "chat", "args": {"question": "What is your GitHub repository URL?"}}
+3. **Choose the Right Tool**: 
    - Modifying `permissions.json`? Use `edit_json`.
    - Modifying a Python script? Use `edit_file` with `replace`.
-3. **Git Workflow**: You MUST use `git_add` before calling `git_commit`.
-4. **Safety**: Never use `create_file` to edit an existing file unless you intend to wipe it.
-5. **Format**: Output ONLY JSON.
+4. **Git Workflow**: You MUST use `git_add` before calling `git_commit`.
+5. **Safety**: Never use `create_file` to edit an existing file unless you intend to wipe it.
+6. **Format**: Output ONLY JSON.
 """
 
     def __init__(self):
@@ -131,6 +151,11 @@ RULES:
         self.web_tool = WebTool(self.permissions)
         self.system_tool = SystemTool()
         self.safe_auto_tool = SafeAutomationTool(self.permissions)
+        
+        # Model cycling initialization
+        self.current_model_index = 0
+        self.current_model = self.AVAILABLE_MODELS[self.current_model_index]
+        self.model_failures = {}  # Track failures per model
         
         # Memory Initialization
         self.messages = []
@@ -148,13 +173,25 @@ RULES:
         except FileNotFoundError:
             return {}
 
+    def _switch_model(self):
+        """Switch to the next available model"""
+        self.current_model_index = (self.current_model_index + 1) % len(self.AVAILABLE_MODELS)
+        self.current_model = self.AVAILABLE_MODELS[self.current_model_index]
+        logger.warning(f"[MODEL SWITCH] Switched to {self.current_model}")
+        print(f"\n[⚠️  RATE LIMIT DETECTED] Switching to model: {self.current_model}")
+        return self.current_model
+
     def _slice_task(self, task_description: str) -> Dict[str, Any]:
-        """Break down a complex task into subtasks"""
+        """Break down a complex task into subtasks with model cycling on rate limit"""
         from google.genai import types
         client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
-        model_name = "gemini-2.5-flash-lite"
         
-        decompose_prompt = f"""Analyze this task and break it down into 3-7 clear, sequential subtasks.
+        attempt = 0
+        max_retries = len(self.AVAILABLE_MODELS)
+        
+        while attempt < max_retries:
+            try:
+                decompose_prompt = f"""Analyze this task and break it down into 3-7 clear, sequential subtasks.
 Return ONLY a JSON object with this format:
 {{
   "original_task": "the original task",
@@ -166,77 +203,106 @@ Return ONLY a JSON object with this format:
 }}
 
 Task: {task_description}"""
-        
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[{"role": "user", "parts": [{"text": decompose_prompt}]}],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1
+                
+                response = client.models.generate_content(
+                    model=self.current_model,
+                    contents=[{"role": "user", "parts": [{"text": decompose_prompt}]}],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1
+                    )
                 )
-            )
-            
-            if not response.text:
-                raise ValueError("Model returned empty response")
-            
-            llm_text = response.text.strip()
-            if llm_text.startswith("```"):
-                llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
-            
-            result = json.loads(llm_text)
-            logger.info(f"Task decomposed into {len(result.get('subtasks', []))} subtasks")
-            return result
-            
-        except Exception as e:
-            return {"error": f"Task slicing failed: {str(e)}"}
+                
+                if not response.text:
+                    raise ValueError("Model returned empty response")
+                
+                llm_text = response.text.strip()
+                if llm_text.startswith("```"):
+                    llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
+                
+                result = json.loads(llm_text)
+                logger.info(f"✓ Task decomposed into {len(result.get('subtasks', []))} subtasks using {self.current_model}")
+                return result
+                
+            except Exception as e:
+                error_str = str(e)
+                logger.error(f"Task slicing failed with {self.current_model}: {error_str}")
+                
+                # Check if rate limited
+                if "429" in error_str or "too many" in error_str.lower() or "rate" in error_str.lower():
+                    logger.warning(f"Rate limit in task slicing. Switching models...")
+                    self._switch_model()
+                    attempt += 1
+                    continue
+                else:
+                    return {"error": f"Task slicing failed: {error_str}"}
 
 
     def _call_llm(self) -> Dict[str, Any]:
         from google.genai import types
-        """Call LLM with system instructions and formatted history"""
-        # Note: Avoid hardcoding API keys in production!
-        client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw") 
-        model_name = "gemini-2.5-flash-lite"
+        """Call LLM with system instructions and formatted history, with model cycling on rate limit"""
+        client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
+        
+        max_retries = len(self.AVAILABLE_MODELS)
+        attempt = 0
+        
+        while attempt < max_retries:
+            try:
+                # 1. Format history for Gemini (Roles: user / model)
+                contents = []
+                for msg in self.messages[1:]:
+                    role = "model" if msg["role"] == "assistant" else "user"
+                    contents.append({"role": role, "parts": [{"text": msg["content"]}]})
 
-        # 1. Format history for Gemini (Roles: user / model)
-        # Skip messages[0] because it's the system prompt
-        contents = []
-        for msg in self.messages[1:]:
-            role = "model" if msg["role"] == "assistant" else "user"
-            contents.append({"role": role, "parts": [{"text": msg["content"]}]})
-
-        try:
-            # 2. Use system_instruction and enforce JSON output
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=self.SYSTEM_PROMPT,
-                    response_mime_type="application/json",
-                    temperature=0.1
+                # 2. Use system_instruction and enforce JSON output
+                response = client.models.generate_content(
+                    model=self.current_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=self.SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        temperature=0.1
+                    )
                 )
-            )
 
-            # 3. Defensive check for empty text
-            if not response.text:
-                raise ValueError("Model returned an empty response (check safety/token limits).")
+                # 3. Defensive check for empty text
+                if not response.text:
+                    raise ValueError("Model returned an empty response (check safety/token limits).")
 
-            llm_text = response.text.strip()
-            
-            # Clean potential markdown wrapping
-            if llm_text.startswith("```"):
-                llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
+                llm_text = response.text.strip()
+                
+                # Clean potential markdown wrapping
+                if llm_text.startswith("```"):
+                    llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
 
-            self.messages.append({"role": "assistant", "content": llm_text})
-            return json.loads(llm_text)
+                self.messages.append({"role": "assistant", "content": llm_text})
+                logger.info(f"✓ Model '{self.current_model}' responded successfully")
+                return json.loads(llm_text)
 
-        except Exception as e:
-            return {
-                "thought": "Internal API error or JSON parsing failed.",
-                "tool": "chat",
-                "args": {"response": f"I hit a snag: {str(e)}"}
-            }
+            except Exception as e:
+                error_str = str(e)
+                logger.error(f"Model '{self.current_model}' error: {error_str}")
+                
+                # Check if it's a rate limit error (429)
+                if "429" in error_str or "too many" in error_str.lower() or "rate" in error_str.lower():
+                    logger.warning(f"Rate limit hit on {self.current_model}. Cycling to next model...")
+                    self._switch_model()
+                    attempt += 1
+                    continue
+                else:
+                    # Non-rate-limit error
+                    return {
+                        "thought": "Internal API error or JSON parsing failed.",
+                        "tool": "chat",
+                        "args": {"response": f"I hit a snag: {error_str}"}
+                    }
+        
+        # All models exhausted
+        return {
+            "thought": "All available models are rate limited.",
+            "tool": "chat",
+            "args": {"response": "All models are currently rate limited. Please try again later."}
+        }
 
     def execute_tool(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         """Execute tool and return result"""
@@ -301,6 +367,7 @@ Task: {task_description}"""
 
     def run(self):
         print("AI Agent Started (Universal Edit Mode)")
+        print(f"Current Model: {self.current_model}")
         print("Type 'reset' to clear memory, 'quit' to exit.")
         print("=" * 60)
         
@@ -340,9 +407,16 @@ Task: {task_description}"""
                     
                     for i, subtask in enumerate(subtasks, 1):
                         print(f"\n>>> Subtask {i}/{len(subtasks)}: {subtask.get('task')}")
+                        
+                        # Build context with previous subtask summaries
+                        context = f"Execute subtask {i}/{len(subtasks)}: {subtask.get('task')}\n"
+                        context += f"Context so far:\n"
+                        context += f"- Original task: {result.get('original_task')}\n"
+                        context += f"- You have completed {i-1} of {len(subtasks)} subtasks.\n"
+                        
                         self.messages.append({
                             "role": "user",
-                            "content": f"Execute subtask {i}: {subtask.get('task')}"
+                            "content": context
                         })
                         
                         sub_response = self._call_llm()
@@ -353,13 +427,33 @@ Task: {task_description}"""
                         if sub_tool != "chat":
                             print(f"    [Args]: {json.dumps(sub_args, indent=2)}")
                         
-                        sub_result = self.execute_tool(sub_tool, sub_args)
-                        print(f"    [Result]: {json.dumps(sub_result, indent=2)}")
-                        
-                        self.messages.append({
-                            "role": "user",
-                            "content": f"Subtask {i} result: {json.dumps(sub_result)}"
-                        })
+                        # Handle chat interactions (asking for user input)
+                        if sub_tool == "chat":
+                            question = sub_args.get("question") or sub_args.get("message")
+                            print(f"    [Question]: {question}")
+                            user_response = input("    ai> ").strip()
+                            sub_result = {"user_provided": user_response}
+                            print(f"    [Response]: {user_response}")
+                            # Store both the question and answer in memory for context
+                            self.messages.append({
+                                "role": "assistant",
+                                "content": f"Asked user: {question}"
+                            })
+                            self.messages.append({
+                                "role": "user",
+                                "content": f"User response for subtask {i}: {user_response}\nPlease use this information for subsequent subtasks that may need it."
+                            })
+                        else:
+                            sub_result = self.execute_tool(sub_tool, sub_args)
+                            print(f"    [Result]: {json.dumps(sub_result, indent=2)}")
+                            self.messages.append({
+                                "role": "assistant",
+                                "content": f"Executed tool '{sub_tool}' for subtask {i}"
+                            })
+                            self.messages.append({
+                                "role": "user",
+                                "content": f"Subtask {i} completed. Result: {json.dumps(sub_result)}"
+                            })
                     
                     print("\n" + "=" * 60)
                     print("[All Subtasks Complete]")
