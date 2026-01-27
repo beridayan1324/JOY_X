@@ -114,7 +114,7 @@ Rules:
         """
         model_name = "Meta-Llama-3-8B-Instruct.Q4_0.gguf" 
 
-        url = "http://localhost:4891/v1/chat/completions"
+        url = "http://10.0.0.14:54321/v1/chat/completions"
         
         payload = {
             "model": model_name,
