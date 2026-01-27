@@ -1,7 +1,8 @@
 {
   "allowed_base_dirs": [
     "C:\\Users\\berid\\Downloads",
-    "C:\\coding\\JOY_X"
+    "C:\\coding\\JOY_X",
+    "C:\\"
   ],
   "max_file_size_kb": 1024,
   "allowed_git_repos": [
