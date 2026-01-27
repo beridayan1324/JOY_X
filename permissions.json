@@ -18,5 +18,17 @@
     "html.duckduckgo.com"
   ],
   "max_http_requests_per_run": 10,
-  "user_agent": "AI-Agent/1.0 (Educational Purpose)"
+  "user_agent": "AI-Agent/1.0 (Educational Purpose)",
+  "email_enabled": true,
+  "allowed_email_recipients": [
+    "beridayan2008@gmail.com",
+    "@yourcompany.com"
+  ],
+  "email_config": {
+    "smtp_server": "smtp.gmail.com",
+    "smtp_port": 587,
+    "sender_email": "beridayan2008@gmail.com",
+    "sender_password": "lbhm sfxb qwbi frlx",
+    "sender_name": "AI Agent"
+  }
 }

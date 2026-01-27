@@ -23,6 +23,7 @@ from tools.git_tools import GitTool
 from tools.web_tools import WebTool
 from tools.system_tools import SystemTool
 from tools.safe_automation import SafeAutomationTool
+from tools.email_tools import EmailTool
 
 # Configure logging
 LOG_DIR = Path("logs")
@@ -123,6 +124,11 @@ Available tools:
 - analyze_code_structure: {folder_path, language} (Scan code for functions/classes/imports)
 - generate_documentation_report: {code_analysis, output_path} (Create markdown documentation)
 
+# EMAIL (Permission-Based)
+- send_email: {recipient, subject, body, html_body} (Send email to approved recipient)
+- send_bulk_email: {recipients, subject, body, html_body} (Send emails to multiple approved recipients)
+  * Requires "email_enabled": true and recipient in "allowed_email_recipients" in permissions.json
+
 # TASK MANAGEMENT
 - slice_task: {task_description} (Break complex task into numbered subtasks for execution)
 
@@ -151,6 +157,7 @@ RULES:
         self.web_tool = WebTool(self.permissions)
         self.system_tool = SystemTool()
         self.safe_auto_tool = SafeAutomationTool(self.permissions)
+        self.email_tool = EmailTool(self.permissions)
         
         # Model cycling initialization
         self.current_model_index = 0
@@ -221,7 +228,7 @@ Task: {task_description}"""
                     llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
                 
                 result = json.loads(llm_text)
-                logger.info(f"✓ Task decomposed into {len(result.get('subtasks', []))} subtasks using {self.current_model}")
+                logger.info(f"[OK] Task decomposed into {len(result.get('subtasks', []))} subtasks using {self.current_model}")
                 return result
                 
             except Exception as e:
@@ -276,7 +283,7 @@ Task: {task_description}"""
                     llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
 
                 self.messages.append({"role": "assistant", "content": llm_text})
-                logger.info(f"✓ Model '{self.current_model}' responded successfully")
+                logger.info(f"[OK] Model '{self.current_model}' responded successfully")
                 return json.loads(llm_text)
 
             except Exception as e:
@@ -355,6 +362,10 @@ Task: {task_description}"""
             elif tool_name == "analyze_code_structure": return self.safe_auto_tool.analyze_code_structure(**args)
             elif tool_name == "generate_documentation_report": return self.safe_auto_tool.generate_documentation_report(**args)
             
+            # --- EMAIL TOOLS ---
+            elif tool_name == "send_email": return self.email_tool.send_email(**args)
+            elif tool_name == "send_bulk_email": return self.email_tool.send_bulk_email(**args)
+            
             # --- TASK MANAGEMENT ---
             elif tool_name == "slice_task": return self._slice_task(**args)
             
@@ -429,7 +440,11 @@ Task: {task_description}"""
                         
                         # Handle chat interactions (asking for user input)
                         if sub_tool == "chat":
-                            question = sub_args.get("question") or sub_args.get("message")
+                            # Handle both dict and potential edge cases
+                            if isinstance(sub_args, dict):
+                                question = sub_args.get("question") or sub_args.get("message")
+                            else:
+                                question = str(sub_args)
                             print(f"    [Question]: {question}")
                             user_response = input("    ai> ").strip()
                             sub_result = {"user_provided": user_response}
@@ -444,6 +459,10 @@ Task: {task_description}"""
                                 "content": f"User response for subtask {i}: {user_response}\nPlease use this information for subsequent subtasks that may need it."
                             })
                         else:
+                            # Ensure sub_args is a dict
+                            if not isinstance(sub_args, dict):
+                                print(f"    [Warning]: Expected dict args, got {type(sub_args).__name__}")
+                                sub_args = {}
                             sub_result = self.execute_tool(sub_tool, sub_args)
                             print(f"    [Result]: {json.dumps(sub_result, indent=2)}")
                             self.messages.append({
