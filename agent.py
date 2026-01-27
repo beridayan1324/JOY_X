@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 class AIAgent:
     """Secure AI Agent with explicit tool dispatching"""
     
-    # --- UPDATED SYSTEM PROMPT ---
+    # --- SYSTEM PROMPT ---
+    # Defines the persona and strictly enforces the JSON format and tool names.
     SYSTEM_PROMPT = """You are a helpful AI assistant with FULL CONTROL over this system via tools.
 
 You MUST respond ONLY with valid JSON in this exact format:
@@ -49,20 +50,21 @@ Available tools:
 - list_dir: {path} (Lists files. If path is unknown, use ".")
 - read_file: {path}
 - create_file: {path, content, overwrite}
-- make_directory: {path} (recursive creation)
-- move_item: {source, destination} (rename/move)
-- delete_item: {path} (files or empty dirs)
+- make_directory: {path} (Creates folders recursively)
+- move_item: {source, destination} (Rename or move)
+- delete_item: {path} (Files or empty dirs)
 
 # GIT
 - git_status: {repo_path}
-- git_diff: {repo_path} (view changes)
+- git_diff: {repo_path}
 - git_pull: {repo_path}
 - git_commit: {repo_path, message}
 - git_push: {repo_path, confirmed}
 
 # WEB
 - web_search: {query}
-- fetch_url: {url}
+- fetch_url: {url} (Get raw HTML)
+- scrape_text: {url} (Get clean text)
 - download_file: {url, path}
 
 # SYSTEM
@@ -70,8 +72,8 @@ Available tools:
 - execute_shell: {command} (Run terminal commands. Use caution.)
 
 Rules:
-1. You may ONLY use these specific tool names. Do not invent new tools like "create_dir".
-2. If a task requires multiple steps, perform ONLY the FIRST step.
+1. You may ONLY use these specific tool names. Do NOT use "create_dir", use "make_directory".
+2. If the user asks to "save" web content to a file, add a "path" argument to fetch_url or scrape_text.
 3. Use list_dir to find paths if you are unsure.
 4. Output ONLY JSON.
 """
@@ -97,7 +99,7 @@ Rules:
 
     def _call_llm(self, user_input: str) -> Dict[str, Any]:
         """Call the local LLM with robust JSON parsing."""
-        # UPDATE THIS IP IF NEEDED
+        # UPDATE THIS IP IF YOUR LOCAL SERVER IP CHANGES
         url = "http://10.0.0.14:54321/v1/chat/completions"
         model_name = "Meta-Llama-3-8B-Instruct.Q4_0.gguf" 
         
@@ -108,7 +110,7 @@ Rules:
                 {"role": "user", "content": user_input}
             ],
             "temperature": 0.1,
-            "max_tokens": 512
+            "max_tokens": 1024
         }
 
         try:
@@ -118,7 +120,8 @@ Rules:
             data = response.json()
             llm_text = data['choices'][0]['message']['content'].strip()
 
-            # --- ROBUST PARSING LOGIC ---
+            # --- ROBUST JSON PARSING ---
+            # Finds the first '{' to ignore any preamble text
             start_index = llm_text.find('{')
             if start_index != -1:
                 try:
@@ -131,6 +134,7 @@ Rules:
                 except json.JSONDecodeError:
                     pass
             
+            # If JSON fails, return as chat message
             return {"tool": "chat", "args": {"message": llm_text}}
 
         except Exception as e:
@@ -146,7 +150,6 @@ Rules:
             elif tool_name == "create_file":
                 return self.fs_tool.create_file(**args)
             elif tool_name == "list_dir":
-                # Auto-fix missing path to "."
                 if "path" not in args: args["path"] = "."
                 return self.fs_tool.list_dir(**args)
             elif tool_name == "make_directory":
@@ -169,11 +172,34 @@ Rules:
             elif tool_name == "git_push":
                 return self.git_tool.git_push(**args)
 
-            # --- WEB ---
+            # --- WEB (With Scrape & Save Fix) ---
             elif tool_name == "web_search":
                 return self.web_tool.web_search(**args)
-            elif tool_name == "fetch_url":
-                return self.web_tool.fetch_url(**args)
+                
+            elif tool_name == "fetch_url" or tool_name == "scrape_text":
+                # 1. Extract 'path' if the LLM provided it (it's not valid for the web tool itself)
+                save_path = args.pop("path", None)
+                
+                # 2. Run the actual web tool
+                if tool_name == "fetch_url":
+                    result = self.web_tool.fetch_url(**args)
+                else:
+                    result = self.web_tool.scrape_text(**args)
+                
+                # 3. If we have a path and the fetch succeeded, save the file
+                if save_path and result.get("success"):
+                    # 'scrape_text' returns 'text', 'fetch_url' usually returns raw content.
+                    # We check for 'text' first, then fallback to 'content' or stringify the whole result.
+                    content = result.get("text") or result.get("content")
+                    
+                    if content:
+                        save_result = self.fs_tool.create_file(save_path, str(content), overwrite=True)
+                        result["saved_to_file"] = save_result
+                    else:
+                        result["saved_to_file"] = {"success": False, "error": "No content retrieved to save"}
+
+                return result
+
             elif tool_name == "download_file":
                 return self.web_tool.download_file(**args)
 
@@ -236,14 +262,17 @@ Rules:
                 
                 print(f"\n[Result]:")
                 if isinstance(result, dict) and result.get("success", False):
+                    # Pretty print successful JSON results
                     print(json.dumps(result, indent=2))
                 else:
+                    # Print errors or simple strings directly
                     print(result)
                 print()
                 
                 self.log_action(user_input, tool_name, args, result)
                 
             except KeyboardInterrupt:
+                print("\nStopping...")
                 break
             except Exception as e:
                 logger.error(f"REPL error: {e}")
