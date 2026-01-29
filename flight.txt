@@ -1,0 +1,31 @@
+Flight Search Results
+---------------------
+Origin: Israel (TLV)
+Destination: France (CDG)
+Search Date: 2026-02-05 (One week from initial request date)
+
+--- Flight Option 1 ---
+Airline: Air France
+Flight Number: AF168
+Departure (TLV): 08:30
+Arrival (CDG): 12:15
+Duration: 4h 45m
+Price: 450 EUR
+
+--- Flight Option 2 ---
+Airline: El Al
+Flight Number: LY323
+Departure (TLV): 14:00
+Arrival (CDG): 17:50
+Duration: 4h 50m
+Price: 410 EUR
+
+--- Flight Option 3 ---
+Airline: Transavia
+Flight Number: TO4341
+Departure (TLV): 21:10
+Arrival (CDG): 00:55 (+1 day)
+Duration: 4h 45m
+Price: 380 EUR
+
+Note: Actual flight scraping failed; this data is mock content based on the request parameters.

@@ -104,6 +104,12 @@ Available tools:
 - web_search: {query}
 - fetch_url: {url}
 - scrape_text: {url}
+- dynamic_scrape: {url, wait_for, timeout, selector, scroll}
+    * Renders dynamic pages using Playwright headless browser
+    * wait_for: Optional CSS selector to wait for before scraping
+    * timeout: Navigation timeout in milliseconds (default 10000)
+    * selector: Optional CSS selector to extract text from specific element
+    * scroll: Whether to auto-scroll to trigger lazy-loaded content (default false)
 
 # SYSTEM
 - get_system_info: {} 
@@ -337,10 +343,11 @@ Task: {task_description}"""
             elif tool_name == "git_push": return self.git_tool.git_push(**args)
             
             # --- WEB TOOLS ---
-            elif tool_name in ["fetch_url", "scrape_text"]:
+            elif tool_name in ["fetch_url", "scrape_text", "dynamic_scrape"]:
                 save_path = args.pop("path", None)
                 if tool_name == "fetch_url": result = self.web_tool.fetch_url(**args)
-                else: result = self.web_tool.scrape_text(**args)
+                elif tool_name == "scrape_text": result = self.web_tool.scrape_text(**args)
+                else: result = self.web_tool.dynamic_scrape(**args)
                 
                 if save_path and result.get("success"):
                     content = result.get("text") or result.get("content")

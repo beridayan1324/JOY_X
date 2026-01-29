@@ -3,8 +3,16 @@ Web Tools - UPGRADED
 """
 import requests
 from urllib.parse import urlparse
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from bs4 import BeautifulSoup
+import time
+
+try:
+    from playwright.sync_api import sync_playwright  # type: ignore
+    _PLAYWRIGHT_AVAILABLE = True
+except Exception:
+    sync_playwright = None  # type: ignore
+    _PLAYWRIGHT_AVAILABLE = False
 
 class WebTool:
     def __init__(self, permissions: Dict[str, Any]):
@@ -84,3 +92,74 @@ class WebTool:
         clean_text = '\n'.join(chunk for chunk in chunks if chunk)
         
         return {"success": True, "text": clean_text[:5000]}
+
+    def dynamic_scrape(self, url: str, wait_for: Optional[str] = None, timeout: int = 10000, selector: Optional[str] = None, scroll: bool = False) -> Dict[str, Any]:
+        """Render dynamic pages using a headless browser (Playwright).
+
+        Args:
+            url: The page URL to render.
+            wait_for: Optional CSS selector or string to wait for.
+            timeout: Navigation timeout in milliseconds.
+            selector: If provided, extract the inner text of this selector instead of full page text.
+            scroll: If True, perform simple auto-scrolling to trigger lazy-loaded content.
+
+        Returns:
+            Dict with keys: success, url, status (if available), text or error.
+        """
+        if not _PLAYWRIGHT_AVAILABLE:
+            return {"success": False, "error": "Playwright is not installed. Add 'playwright' to requirements and run 'playwright install'."}
+
+        try:
+            self._validate_url(url)
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                page = browser.new_page(user_agent=self.user_agent)
+                page.set_default_navigation_timeout(timeout)
+                page.goto(url)
+
+                # Optional wait for selector or short pause
+                if wait_for:
+                    try:
+                        page.wait_for_selector(wait_for, timeout=timeout)
+                    except Exception:
+                        # Silently continue if selector not found in time
+                        pass
+                else:
+                    time.sleep(min(2, timeout / 1000))
+
+                # Optional simple scrolling to load lazy content
+                if scroll:
+                    previous_height = 0
+                    for _ in range(6):
+                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                        time.sleep(0.5)
+                        height = page.evaluate("document.body.scrollHeight")
+                        if height == previous_height:
+                            break
+                        previous_height = height
+
+                # Extract content
+                if selector:
+                    try:
+                        text = page.inner_text(selector)
+                    except Exception as e:
+                        text = page.content()
+                else:
+                    text = page.content()
+
+                # Close browser
+                browser.close()
+
+                # Post-process with BeautifulSoup similar to `scrape_text`
+                soup = BeautifulSoup(text, 'html.parser')
+                for script in soup(["script", "style"]):
+                    script.decompose()
+                body_text = soup.get_text()
+                lines = (line.strip() for line in body_text.splitlines())
+                chunks = (phrase.strip() for line in lines for phrase in line.split("  "))
+                clean_text = '\n'.join(chunk for chunk in chunks if chunk)
+
+                return {"success": True, "url": url, "text": clean_text[:10000]}
+
+        except Exception as e:
+            return {"success": False, "error": str(e)}
