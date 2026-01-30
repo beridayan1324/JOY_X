@@ -22,7 +22,8 @@
   "email_enabled": true,
   "allowed_email_recipients": [
     "beridayan2008@gmail.com",
-    "@yourcompany.com"
+    "@yourcompany.com",
+    "orelsorekml@gmail.com"
   ],
   "email_config": {
     "smtp_server": "smtp.gmail.com",

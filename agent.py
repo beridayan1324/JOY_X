@@ -24,6 +24,7 @@ from tools.web_tools import WebTool
 from tools.system_tools import SystemTool
 from tools.safe_automation import SafeAutomationTool
 from tools.email_tools import EmailTool
+from tools.db_tool import DBTool
 
 # Configure logging
 LOG_DIR = Path("logs")
@@ -114,6 +115,7 @@ Available tools:
 # SYSTEM
 - get_system_info: {} 
 - execute_shell: {command}
+- create_schtask: {task_name, time(HH:MM), command, schedule='ONCE', start_date=None, run_as_highest=False, force=False}
 
 # SAFE AUTOMATION (Read-Only & Approval-Based)
 ## Disk Analysis
@@ -170,14 +172,38 @@ RULES:
         self.current_model = self.AVAILABLE_MODELS[self.current_model_index]
         self.model_failures = {}  # Track failures per model
         
-        # Memory Initialization
+        # Memory Initialization (in-memory + persistent DB)
+        self.db_tool = DBTool()
+        self.input_control_tool = InputControlTool(self.permissions)
+        self.input_control_confirmed = False
         self.messages = []
         self._reset_memory()
 
+        # Load persisted messages (if any) and append to in-memory history
+        try:
+            prev = self.db_tool.load_messages()
+            for m in prev:
+                # Do not load system prompts from DB (system prompt is always first)
+                self.messages.append({"role": m['role'], "content": m['content']})
+            if prev:
+                logger.info(f"Loaded {len(prev)} messages from persistent memory (memory.db)")
+        except Exception as e:
+            logger.error(f"Failed to load persistence DB: {e}")
+
     def _reset_memory(self):
+        # Keep a clean system prompt at the head of the in-memory conversation
         self.messages = [
             {"role": "system", "content": self.SYSTEM_PROMPT}
         ]
+
+    def _clear_persistent_memory(self):
+        """Clear persistent DB memory and reset in-memory messages."""
+        try:
+            self.db_tool.clear_messages()
+            logger.info("Persistent memory (memory.db) cleared.")
+        except Exception as e:
+            logger.error(f"Failed to clear memory DB: {e}")
+        self._reset_memory()
 
     def _load_permissions(self) -> Dict[str, Any]:
         try:
@@ -289,6 +315,11 @@ Task: {task_description}"""
                     llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
 
                 self.messages.append({"role": "assistant", "content": llm_text})
+                # Persist assistant reply
+                try:
+                    self.db_tool.save_message("assistant", llm_text)
+                except Exception as e:
+                    logger.error(f"Failed to persist assistant message: {e}")
                 logger.info(f"[OK] Model '{self.current_model}' responded successfully")
                 return json.loads(llm_text)
 
@@ -360,6 +391,15 @@ Task: {task_description}"""
             # --- SYSTEM TOOLS ---
             elif tool_name == "get_system_info": return self.system_tool.get_system_info()
             elif tool_name == "execute_shell": return self.system_tool.execute_shell(**args)
+            elif tool_name == "create_schtask": return self.system_tool.create_schtask(**args)
+            elif tool_name == "input_control":
+                # Permission and confirmation checks
+                if not self.permissions.get('allow_input_control', False):
+                    return {"success": False, "error": "Input control is disabled in permissions.json. Add 'allow_input_control': true to enable."}
+                if not self.input_control_confirmed:
+                    return {"success": False, "error": "Input control not confirmed. Type 'CONFIRM INPUT CONTROL' in the REPL to enable for this session."}
+                # Expect args to be a dict representing the action
+                return self.input_control_tool.execute(args)
             
             # --- SAFE AUTOMATION TOOLS ---
             elif tool_name == "analyze_disk_usage": return self.safe_auto_tool.analyze_disk_usage(**args)
@@ -394,12 +434,27 @@ Task: {task_description}"""
                 user_input = input("ai> ").strip()
                 if user_input.lower() in ['quit', 'exit']: break
                 if user_input.lower() == 'reset':
-                    self._reset_memory()
+                    # Clear both in-memory and persistent DB memory
+                    self._clear_persistent_memory()
                     print("[Memory Cleared]")
+                    continue
+
+                # Confirmation for enabling input control
+                if user_input.strip() == 'CONFIRM INPUT CONTROL':
+                    if not self.permissions.get('allow_input_control', False):
+                        print("Input control is disabled in permissions.json. Set 'allow_input_control': true to enable.")
+                    else:
+                        self.input_control_confirmed = True
+                        print("[Input Control Confirmed] Input control is now enabled for this session.")
                     continue
                 if not user_input: continue
                 
                 self.messages.append({"role": "user", "content": user_input})
+                # Persist user message
+                try:
+                    self.db_tool.save_message("user", user_input)
+                except Exception as e:
+                    logger.error(f"Failed to persist user message: {e}")
                 print("\n[Thinking...]")
                 llm_response = self._call_llm()
                 
@@ -461,10 +516,19 @@ Task: {task_description}"""
                                 "role": "assistant",
                                 "content": f"Asked user: {question}"
                             })
+                            try:
+                                self.db_tool.save_message("assistant", f"Asked user: {question}")
+                            except Exception as e:
+                                logger.error(f"Failed to persist assistant question: {e}")
+
                             self.messages.append({
                                 "role": "user",
                                 "content": f"User response for subtask {i}: {user_response}\nPlease use this information for subsequent subtasks that may need it."
                             })
+                            try:
+                                self.db_tool.save_message("user", f"User response for subtask {i}: {user_response}")
+                            except Exception as e:
+                                logger.error(f"Failed to persist subtask user response: {e}")
                         else:
                             # Ensure sub_args is a dict
                             if not isinstance(sub_args, dict):
@@ -476,10 +540,19 @@ Task: {task_description}"""
                                 "role": "assistant",
                                 "content": f"Executed tool '{sub_tool}' for subtask {i}"
                             })
+                            try:
+                                self.db_tool.save_message("assistant", f"Executed tool '{sub_tool}' for subtask {i}")
+                            except Exception as e:
+                                logger.error(f"Failed to persist executed tool message: {e}")
+
                             self.messages.append({
                                 "role": "user",
                                 "content": f"Subtask {i} completed. Result: {json.dumps(sub_result)}"
                             })
+                            try:
+                                self.db_tool.save_message("user", f"Subtask {i} completed. Result: {json.dumps(sub_result)}")
+                            except Exception as e:
+                                logger.error(f"Failed to persist subtask result: {e}")
                     
                     print("\n" + "=" * 60)
                     print("[All Subtasks Complete]")
@@ -491,6 +564,10 @@ Task: {task_description}"""
                         "role": "user", 
                         "content": f"Tool '{tool_name}' output: {json.dumps(result)}"
                     })
+                    try:
+                        self.db_tool.save_message("user", f"Tool '{tool_name}' output: {json.dumps(result)}")
+                    except Exception as e:
+                        logger.error(f"Failed to persist tool output: {e}")
                 print()
                 
             except KeyboardInterrupt:
