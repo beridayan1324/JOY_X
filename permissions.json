@@ -19,6 +19,7 @@
   ],
   "max_http_requests_per_run": 10,
   "user_agent": "AI-Agent/1.0 (Educational Purpose)",
+  "allow_input_control": true,
   "email_enabled": true,
   "allowed_email_recipients": [
     "beridayan2008@gmail.com",

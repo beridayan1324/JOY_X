@@ -25,6 +25,7 @@ from tools.system_tools import SystemTool
 from tools.safe_automation import SafeAutomationTool
 from tools.email_tools import EmailTool
 from tools.db_tool import DBTool
+from tools.input_control import InputControlTool
 
 # Configure logging
 LOG_DIR = Path("logs")
@@ -116,6 +117,10 @@ Available tools:
 - get_system_info: {} 
 - execute_shell: {command}
 - create_schtask: {task_name, time(HH:MM), command, schedule='ONCE', start_date=None, run_as_highest=False, force=False}
+- input_control: {action, dry_run=True}
+    * INPUT CONTROL ACTIONS (high risk; requires `allow_input_control: true` in permissions.json and runtime confirmation `CONFIRM INPUT CONTROL`)
+    * Supported actions: open_url {url}, move {x,y}, click {x,y}, type {text}, hotkey {keys}, wait {seconds}, sequence {sequence:list}, google_search {query, dry_run}
+    * Example: {"action":"google_search","query":"first president of the United States","dry_run":false} (Opens browser, types query, presses Enter, and returns search results from DuckDuckGo)
 
 # SAFE AUTOMATION (Read-Only & Approval-Based)
 ## Disk Analysis
@@ -393,12 +398,51 @@ Task: {task_description}"""
             elif tool_name == "execute_shell": return self.system_tool.execute_shell(**args)
             elif tool_name == "create_schtask": return self.system_tool.create_schtask(**args)
             elif tool_name == "input_control":
-                # Permission and confirmation checks
+                # Expect args to be a dict representing the action
+                if not isinstance(args, dict):
+                    return {"success": False, "error": "Args must be a dict for input_control"}
+
+                # High-level helper: google_search -> perform GUI actions then fetch search results
+                if args.get('action') == 'google_search':
+                    query = args.get('query')
+                    if not query:
+                        return {"success": False, "error": "Missing 'query' for google_search"}
+                    dry_run = bool(args.get('dry_run', True))
+
+                    # More reliable sequence: open, wait longer, focus address bar (Ctrl+L), type query, press Enter
+                    seq = [
+                        {"action": "open_url", "url": "https://www.google.com", "dry_run": dry_run},
+                        {"action": "wait", "seconds": 2, "dry_run": dry_run},
+                        {"action": "hotkey", "keys": ["ctrl", "l"], "dry_run": dry_run},
+                        {"action": "wait", "seconds": 0.2, "dry_run": dry_run},
+                        {"action": "type", "text": query, "dry_run": dry_run},
+                        {"action": "hotkey", "keys": ["enter"], "dry_run": dry_run}
+                    ]
+
+                    if dry_run:
+                        planned = [self.input_control_tool._describe(a) for a in seq]
+                        return {"success": True, "dry_run": True, "planned_sequence": planned}
+
+                    # For real execution, require permission + confirmation
+                    if not self.permissions.get('allow_input_control', False):
+                        return {"success": False, "error": "Input control is disabled in permissions.json. Add 'allow_input_control': true to enable."}
+                    if not self.input_control_confirmed:
+                        return {"success": False, "error": "Input control not confirmed. Type 'CONFIRM INPUT CONTROL' in the REPL to enable for this session."}
+
+                    # Execute sequence via input control
+                    seq_action = {"action": "sequence", "sequence": seq, "dry_run": False}
+                    seq_result = self.input_control_tool.execute(seq_action)
+
+                    # After performing GUI actions, fetch search results via WebTool (DuckDuckGo HTML)
+                    search_result = self.web_tool.web_search(query)
+                    return {"success": True, "input_result": seq_result, "search_result": search_result}
+
+                # For low-level actions, require permission & confirmation
                 if not self.permissions.get('allow_input_control', False):
                     return {"success": False, "error": "Input control is disabled in permissions.json. Add 'allow_input_control': true to enable."}
                 if not self.input_control_confirmed:
                     return {"success": False, "error": "Input control not confirmed. Type 'CONFIRM INPUT CONTROL' in the REPL to enable for this session."}
-                # Expect args to be a dict representing the action
+
                 return self.input_control_tool.execute(args)
             
             # --- SAFE AUTOMATION TOOLS ---
@@ -448,7 +492,33 @@ Task: {task_description}"""
                         print("[Input Control Confirmed] Input control is now enabled for this session.")
                     continue
                 if not user_input: continue
-                
+
+                # Quick REPL helper: direct tool invocation with 'tool:' prefix
+                if user_input.strip().lower().startswith('tool:'):
+                    payload = user_input.strip()[5:].strip()
+                    try:
+                        parsed = None
+                        try:
+                            parsed = json.loads(payload)
+                        except Exception:
+                            # Try form: "tool_name {json_args}"
+                            parts = payload.split(None, 1)
+                            if len(parts) == 2:
+                                tool_name = parts[0]
+                                args = json.loads(parts[1])
+                                parsed = {"tool": tool_name, "args": args}
+                        if not parsed:
+                            print("Could not parse tool payload. Use: tool: {\"tool\": \"name\", \"args\": {}} or tool: tool_name {json_args}")
+                        else:
+                            tool_name = parsed.get('tool')
+                            args = parsed.get('args', {})
+                            print(f"[Direct Tool] Executing {tool_name} with args {args}")
+                            result = self.execute_tool(tool_name, args)
+                            print(json.dumps(result, indent=2))
+                    except Exception as e:
+                        print(f"Tool invocation failed: {e}")
+                    continue
+
                 self.messages.append({"role": "user", "content": user_input})
                 # Persist user message
                 try:

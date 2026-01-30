@@ -21,4 +21,8 @@ result = agent.execute_tool('generate_documentation_report', {
 })
 print("✓ generate_documentation_report works:", result.get('success'))
 
+# Test input control google_search (dry_run should be allowed even if permission disabled)
+res = agent.execute_tool('input_control', {'action':'google_search','query':'first president of the United States','dry_run':True})
+print("✓ input_control google_search dry_run:", res.get('dry_run'), res.get('planned_sequence')[:3] if res.get('planned_sequence') else None)
+
 print("\n✅ ALL TOOLS INTEGRATED INTO AGENT!")

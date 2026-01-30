@@ -250,3 +250,37 @@ Try any of these commands with your agent:
 - `Check if my disk is healthy`
 
 The agent will use these tools intelligently to help you!
+
+---
+
+## 🤖 5. INPUT CONTROL (GUI Automation) ⚠️
+
+**Purpose:** Allow the agent to control mouse and keyboard to interact with GUI applications (e.g., open browser, type, click).
+
+**Very Important Safety Requirements:**
+- You must set `"allow_input_control": true` in `permissions.json` to enable **execution**.
+- You must type `CONFIRM INPUT CONTROL` in the agent REPL to confirm for the current session.
+- By default, actions run in `dry_run` mode (no real input) until you explicitly set `dry_run: false`.
+- Emergency abort: move your mouse cursor to the top-left corner (0,0) to trigger `pyautogui` failsafe.
+
+**Supported actions:**
+- `open_url`: open a web page in the default browser
+- `move`, `click`, `double_click`, `type`, `hotkey`, `wait`, `sequence`
+- `google_search`: high-level action that opens the browser, types the query and presses Enter, then returns search results via DuckDuckGo HTML scraping (no Google API required)
+
+**Example (dry run, safe):**
+```json
+{"tool": "input_control", "args": {"action": "google_search", "query": "first president of the United States", "dry_run": true}}
+```
+
+**Example (execute):**
+1. Edit `permissions.json` and set `"allow_input_control": true`.
+2. Start the agent: `python agent.py`
+3. In the REPL, type: `CONFIRM INPUT CONTROL` and press Enter.
+4. Run the tool (non-dry run):
+```json
+{"tool": "input_control", "args": {"action": "google_search", "query": "first president of the United States", "dry_run": false}}
+```
+
+**Note:** The agent will both perform the GUI actions and return a parsed list of search results (title, link, snippet).
+
