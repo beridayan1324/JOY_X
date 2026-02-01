@@ -8,3 +8,4 @@ python-dotenv
 playwright>=1.40.0
 pyautogui
 pillow
+google-genai>=0.3.0

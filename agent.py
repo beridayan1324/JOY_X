@@ -227,7 +227,7 @@ RULES:
 
     def _slice_task(self, task_description: str) -> Dict[str, Any]:
         """Break down a complex task into subtasks with model cycling on rate limit"""
-        from google.genai import types
+        from google.genai  import types
         client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
         
         attempt = 0
