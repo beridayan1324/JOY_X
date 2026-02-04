@@ -115,11 +115,18 @@ Available tools:
 
 # SYSTEM
 - get_system_info: {} 
-- execute_shell: {command}
+- get_system_stats: {} (Get CPU, RAM, Battery, Disk usage percentages)
+- execute_shell: {command, timeout=10} (Set timeout<=0 for no timeout)
 - create_schtask: {task_name, time(HH:MM), command, schedule='ONCE', start_date=None, run_as_highest=False, force=False}
+- take_screenshot: {} (Capture primary monitor and save to screenshots/ folder)
+- list_active_windows: {} (List all running processes/windows)
+- kill_process: {name_or_pid} (Terminate a process by name or PID)
+- set_volume: {level} (Set volume 0-100, Windows only)
+- toggle_mute: {} (Toggle system mute, Windows only)
+- set_caffeine: {enabled} (Keep PC awake, prevent sleep)
 - input_control: {action, dry_run=True}
     * INPUT CONTROL ACTIONS (high risk; requires `allow_input_control: true` in permissions.json and runtime confirmation `CONFIRM INPUT CONTROL`)
-    * Supported actions: open_url {url}, move {x,y}, click {x,y}, type {text}, hotkey {keys}, wait {seconds}, sequence {sequence:list}, google_search {query, dry_run}
+    * Supported actions: open_url {url}, move {x,y}, click {x,y}, type {text}, hotkey {keys}, wait {seconds}, sequence {sequence:list}, scroll {clicks}, press {key}, key_down {key}, key_up {key}, drag {x,y}, macro {name, params}, google_search {query, dry_run}
     * Example: {"action":"google_search","query":"first president of the United States","dry_run":false} (Opens browser, types query, presses Enter, and returns search results from DuckDuckGo)
 
 # SAFE AUTOMATION (Read-Only & Approval-Based)
@@ -395,8 +402,15 @@ Task: {task_description}"""
 
             # --- SYSTEM TOOLS ---
             elif tool_name == "get_system_info": return self.system_tool.get_system_info()
+            elif tool_name == "get_system_stats": return self.system_tool.get_system_stats()
             elif tool_name == "execute_shell": return self.system_tool.execute_shell(**args)
             elif tool_name == "create_schtask": return self.system_tool.create_schtask(**args)
+            elif tool_name == "take_screenshot": return self.system_tool.take_screenshot(**args)
+            elif tool_name == "list_active_windows": return self.system_tool.list_active_windows()
+            elif tool_name == "kill_process": return self.system_tool.kill_process(**args)
+            elif tool_name == "set_volume": return self.system_tool.set_volume(**args)
+            elif tool_name == "toggle_mute": return self.system_tool.toggle_mute()
+            elif tool_name == "set_caffeine": return self.system_tool.set_caffeine(**args)
             elif tool_name == "input_control":
                 # Expect args to be a dict representing the action
                 if not isinstance(args, dict):
@@ -460,7 +474,10 @@ Task: {task_description}"""
             # --- TASK MANAGEMENT ---
             elif tool_name == "slice_task": return self._slice_task(**args)
             
-            elif tool_name == "chat": return {"response": args.get("message")}
+            elif tool_name == "chat":
+                if isinstance(args, dict):
+                    return {"response": args.get("message") or args.get("question") or ""}
+                return {"response": str(args) if args is not None else ""}
             elif tool_name == "error": return {"error": args.get("message")}
             else: return {"error": f"Unknown tool: {tool_name}"}
 

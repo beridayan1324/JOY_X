@@ -29,7 +29,8 @@ class InputControlTool:
     def execute(self, action: Dict[str, Any]) -> Dict[str, Any]:
         """Execute a single action or a sequence of actions.
         action: { action: str, ... }
-        Supported actions: move, click, double_click, type, hotkey, open_url, wait, sequence
+        Supported actions: move, click, double_click, type, hotkey, open_url, wait, sequence,
+        scroll, press, key_down, key_up, drag, macro
         If `dry_run` is True (default), no real input is performed.
         """
         if not isinstance(action, dict):
@@ -63,11 +64,19 @@ class InputControlTool:
             return {"success": False, "error": "pyautogui is not installed. Install with 'python -m pip install pyautogui pillow'"}
 
         try:
+            if act == "macro":
+                name = str(action.get("name", "")).lower()
+                params = action.get("params", {}) or {}
+                seq = self._macro_sequence(name, params)
+                if not seq:
+                    return {"success": False, "error": f"Unknown macro: {name}"}
+                return self.execute({"action": "sequence", "sequence": seq, "dry_run": False})
+
             if act == "open_url":
                 url = action.get("url")
                 if not url:
                     return {"success": False, "error": "Missing 'url' for open_url"}
-                webbrowser.open(url)
+                webbrowser.open_new_tab(url)
                 return {"success": True, "action": "open_url", "url": url}
 
             if act == "move":
@@ -95,6 +104,41 @@ class InputControlTool:
                 pyautogui.doubleClick()
                 return {"success": True, "action": "double_click"}
 
+            if act == "scroll":
+                clicks = int(action.get("clicks", -500))
+                pyautogui.scroll(clicks)
+                return {"success": True, "action": "scroll", "clicks": clicks}
+
+            if act == "press":
+                key = action.get("key")
+                if not key:
+                    return {"success": False, "error": "Missing 'key' for press"}
+                pyautogui.press(key)
+                return {"success": True, "action": "press", "key": key}
+
+            if act == "key_down":
+                key = action.get("key")
+                if not key:
+                    return {"success": False, "error": "Missing 'key' for key_down"}
+                pyautogui.keyDown(key)
+                return {"success": True, "action": "key_down", "key": key}
+
+            if act == "key_up":
+                key = action.get("key")
+                if not key:
+                    return {"success": False, "error": "Missing 'key' for key_up"}
+                pyautogui.keyUp(key)
+                return {"success": True, "action": "key_up", "key": key}
+
+            if act == "drag":
+                x = action.get("x")
+                y = action.get("y")
+                duration = float(action.get("duration", 0.2))
+                if x is None or y is None:
+                    return {"success": False, "error": "Missing x/y for drag"}
+                pyautogui.dragTo(int(x), int(y), duration=duration)
+                return {"success": True, "action": "drag", "x": x, "y": y}
+
             if act == "type":
                 text = str(action.get("text", ""))
                 interval = float(action.get("interval", 0.05))
@@ -117,3 +161,42 @@ class InputControlTool:
 
         except Exception as e:
             return {"success": False, "error": str(e)}
+
+    def _macro_sequence(self, name: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """High-level reusable UI macros."""
+        wait = float(params.get("wait", 1.5))
+        if name == "open_drive_recents":
+            return [
+                {"action": "open_url", "url": "https://drive.google.com/drive/recent"},
+                {"action": "wait", "seconds": max(wait, 2)},
+            ]
+        if name == "open_url_and_wait":
+            url = params.get("url")
+            if not url:
+                return []
+            return [
+                {"action": "open_url", "url": url},
+                {"action": "wait", "seconds": max(wait, 1)},
+            ]
+        if name == "focus_address_bar":
+            return [
+                {"action": "hotkey", "keys": ["ctrl", "l"]},
+                {"action": "wait", "seconds": 0.2},
+            ]
+        if name == "type_and_enter":
+            text = params.get("text", "")
+            return [
+                {"action": "type", "text": text},
+                {"action": "hotkey", "keys": ["enter"]},
+            ]
+        if name == "search_google":
+            query = params.get("query", "")
+            return [
+                {"action": "open_url", "url": "https://www.google.com"},
+                {"action": "wait", "seconds": max(wait, 2)},
+                {"action": "hotkey", "keys": ["ctrl", "l"]},
+                {"action": "type", "text": query},
+                {"action": "hotkey", "keys": ["enter"]},
+                {"action": "wait", "seconds": max(wait, 2)},
+            ]
+        return []

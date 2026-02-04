@@ -24,7 +24,8 @@
   "allowed_email_recipients": [
     "beridayan2008@gmail.com",
     "@yourcompany.com",
-    "orelsorekml@gmail.com"
+    "orelsorekml@gmail.com",
+    "orwies7@gmail.com"
   ],
   "email_config": {
     "smtp_server": "smtp.gmail.com",
@@ -32,5 +33,8 @@
     "sender_email": "beridayan2008@gmail.com",
     "sender_password": "lbhm sfxb qwbi frlx",
     "sender_name": "AI Agent"
-  }
+  },
+  "telegram_token": "8120943169:AAF7dQxxfPNPFn1ofyUmM-carK3duOXOroE",
+  "allowed_user_ids": [8368244441],
+  "downloads_path": "C:\\Users\\berid\\Downloads"
 }
