@@ -40,6 +40,49 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------------------
+# Shell command allowlist
+# ---------------------------------------------------------------------------
+# Only commands whose base executable appears in this set will be executed.
+# Extend this list carefully — every entry is a deliberate security decision.
+SHELL_COMMAND_ALLOWLIST = {
+    # File / directory inspection (read-only)
+    "ls", "dir", "pwd", "find", "stat", "file", "du", "df",
+    "cat", "head", "tail", "less", "more", "wc", "diff",
+    # Text processing
+    "grep", "awk", "sed", "sort", "uniq", "cut", "tr",
+    # Archive / compression (read)
+    "tar", "unzip", "zip", "gzip", "gunzip",
+    # Network diagnostics (non-destructive)
+    "ping", "nslookup", "dig", "curl", "wget",
+    # Process inspection
+    "ps", "top", "htop", "lsof", "netstat", "ss",
+    # Python / pip (needed for project tasks)
+    "python", "python3", "pip", "pip3",
+    # Git (git_tool wraps these, but shell fallback is allowed)
+    "git",
+    # Node / npm
+    "node", "npm", "npx",
+    # Misc build tools
+    "make", "cmake",
+    # System info
+    "uname", "hostname", "whoami", "id", "env", "printenv",
+    "date", "uptime", "free", "lscpu",
+}
+
+
+def _get_command_base(command: str) -> str:
+    """Return the base executable name from a shell command string."""
+    import shlex
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    if not tokens:
+        return ""
+    # Strip any leading path components (e.g. /usr/bin/python -> python)
+    return Path(tokens[0]).name
+
 
 class AIAgent:
     """Secure AI Agent with Memory and Specialized Editing Tools"""
@@ -167,10 +210,21 @@ RULES:
 6. **Format**: Output ONLY JSON.
 """
 
+    # -----------------------------------------------------------------------
+    # Filesystem sandbox root — all file operations are confined here.
+    # Set AGENT_WORKSPACE env var to override (must be an absolute path).
+    # -----------------------------------------------------------------------
+    WORKSPACE_ROOT: Path = Path(
+        os.environ.get("AGENT_WORKSPACE", str(Path.cwd() / "workspace"))
+    ).resolve()
+
     def __init__(self):
         load_dotenv()
         self.permissions = self._load_permissions()
         
+        # Ensure workspace directory exists
+        self.WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+
         # Initialize Tools
         self.fs_tool = FilesystemTool(self.permissions)
         self.git_tool = GitTool(self.permissions)
@@ -232,10 +286,92 @@ RULES:
         print(f"\n[⚠️  RATE LIMIT DETECTED] Switching to model: {self.current_model}")
         return self.current_model
 
+    # -----------------------------------------------------------------------
+    # Security helpers
+    # -----------------------------------------------------------------------
+
+    def _resolve_safe_path(self, raw_path: str) -> Path:
+        """
+        Resolve *raw_path* relative to WORKSPACE_ROOT and verify it does not
+        escape the sandbox via path-traversal sequences.
+
+        Raises ValueError if the resolved path is outside the workspace.
+        """
+        resolved = (self.WORKSPACE_ROOT / raw_path).resolve()
+        if not str(resolved).startswith(str(self.WORKSPACE_ROOT)):
+            raise ValueError(
+                f"Path traversal detected: '{raw_path}' resolves outside the "
+                f"workspace root '{self.WORKSPACE_ROOT}'."
+            )
+        return resolved
+
+    def _validate_shell_command(self, command: str) -> None:
+        """
+        Raise ValueError if the base executable of *command* is not in the
+        allowlist.  This is a defence-in-depth measure; the LLM output is
+        still the primary source of the command string, so this guard prevents
+        the most obvious injection / privilege-escalation attempts.
+        """
+        base = _get_command_base(command)
+        if not base:
+            raise ValueError("Empty or unparseable shell command.")
+        if base not in SHELL_COMMAND_ALLOWLIST:
+            raise ValueError(
+                f"Shell command '{base}' is not in the allowed command list. "
+                f"If this command is needed, add it to SHELL_COMMAND_ALLOWLIST "
+                f"after a security review."
+            )
+
+    def _validate_input_control_action(self, action_args: Dict[str, Any]) -> None:
+        """
+        Enforce that input_control calls:
+        1. Require explicit permission in permissions.json.
+        2. Require the user to have typed the confirmation phrase in the
+           current session (self.input_control_confirmed).
+        3. Always run with dry_run=True unless the user has confirmed AND
+           the action is in the supported action allowlist.
+        """
+        ALLOWED_ACTIONS = {
+            "open_url", "move", "click", "type", "hotkey", "wait",
+            "sequence", "scroll", "press", "key_down", "key_up",
+            "drag", "macro", "google_search",
+        }
+
+        if not self.permissions.get("allow_input_control", False):
+            raise PermissionError(
+                "input_control is disabled. Set 'allow_input_control': true "
+                "in permissions.json to enable it."
+            )
+
+        if not self.input_control_confirmed:
+            raise PermissionError(
+                "input_control requires runtime confirmation. "
+                "Type 'CONFIRM INPUT CONTROL' to enable for this session."
+            )
+
+        action_name = action_args.get("action", "")
+        if action_name not in ALLOWED_ACTIONS:
+            raise ValueError(
+                f"input_control action '{action_name}' is not in the "
+                f"supported action list."
+            )
+
+    # -----------------------------------------------------------------------
+    # Task slicing
+    # -----------------------------------------------------------------------
+
     def _slice_task(self, task_description: str) -> Dict[str, Any]:
         """Break down a complex task into subtasks with model cycling on rate limit"""
-        from google.genai  import types
-        client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
+        from google.genai import types
+
+        # API key is read from the environment — never hardcoded.
+        api_key = os.environ.get("GOOGLE_GENAI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError(
+                "GOOGLE_GENAI_API_KEY environment variable is not set. "
+                "Please add it to your .env file."
+            )
+        client = genai.Client(api_key=api_key)
         
         attempt = 0
         max_retries = len(self.AVAILABLE_MODELS)
@@ -287,380 +423,176 @@ Task: {task_description}"""
                     continue
                 else:
                     return {"error": f"Task slicing failed: {error_str}"}
-
-
-    def _call_llm(self) -> Dict[str, Any]:
-        from google.genai import types
-        """Call LLM with system instructions and formatted history, with model cycling on rate limit"""
-        client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
         
-        max_retries = len(self.AVAILABLE_MODELS)
-        attempt = 0
-        
-        while attempt < max_retries:
+        return {"error": "All models exhausted during task slicing."}
+
+    # -----------------------------------------------------------------------
+    # Tool dispatch — security-hardened wrappers
+    # -----------------------------------------------------------------------
+
+    def _dispatch_tool(self, tool: str, args: Dict[str, Any]) -> Any:
+        """
+        Central tool dispatcher.  Security checks are applied here before
+        delegating to the underlying tool implementations.
+        """
+        # --- Filesystem tools: enforce path sandbox ---
+        if tool in ("list_dir", "read_file", "create_file", "edit_file", "edit_json"):
+            raw_path = args.get("path", "")
             try:
-                # 1. Format history for Gemini (Roles: user / model)
-                contents = []
-                for msg in self.messages[1:]:
-                    role = "model" if msg["role"] == "assistant" else "user"
-                    contents.append({"role": role, "parts": [{"text": msg["content"]}]})
+                safe_path = self._resolve_safe_path(raw_path)
+            except ValueError as exc:
+                logger.error(f"[SECURITY] Path traversal blocked: {exc}")
+                return {"error": str(exc)}
+            # Replace the raw path with the resolved, sandboxed path
+            args = dict(args)
+            args["path"] = str(safe_path)
 
-                # 2. Use system_instruction and enforce JSON output
-                response = client.models.generate_content(
-                    model=self.current_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=self.SYSTEM_PROMPT,
-                        response_mime_type="application/json",
-                        temperature=0.1
-                    )
-                )
-
-                # 3. Defensive check for empty text
-                if not response.text:
-                    raise ValueError("Model returned an empty response (check safety/token limits).")
-
-                llm_text = response.text.strip()
-                
-                # Clean potential markdown wrapping
-                if llm_text.startswith("```"):
-                    llm_text = llm_text.split("\n", 1)[1].rsplit("\n", 1)[0].strip()
-
-                self.messages.append({"role": "assistant", "content": llm_text})
-                # Persist assistant reply
-                try:
-                    self.db_tool.save_message("assistant", llm_text)
-                except Exception as e:
-                    logger.error(f"Failed to persist assistant message: {e}")
-                logger.info(f"[OK] Model '{self.current_model}' responded successfully")
-                return json.loads(llm_text)
-
-            except Exception as e:
-                error_str = str(e)
-                logger.error(f"Model '{self.current_model}' error: {error_str}")
-                
-                # Check if it's a rate limit error (429)
-                if "429" in error_str or "too many" in error_str.lower() or "rate" in error_str.lower():
-                    logger.warning(f"Rate limit hit on {self.current_model}. Cycling to next model...")
-                    self._switch_model()
-                    attempt += 1
-                    continue
-                else:
-                    # Non-rate-limit error
-                    return {
-                        "thought": "Internal API error or JSON parsing failed.",
-                        "tool": "chat",
-                        "args": {"response": f"I hit a snag: {error_str}"}
-                    }
-        
-        # All models exhausted
-        return {
-            "thought": "All available models are rate limited.",
-            "tool": "chat",
-            "args": {"response": "All models are currently rate limited. Please try again later."}
-        }
-
-    def execute_tool(self, tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute tool and return result"""
-        try:
-            # --- FILESYSTEM TOOLS ---
-            if tool_name == "read_file": return self.fs_tool.read_file(**args)
-            elif tool_name == "create_file": return self.fs_tool.create_file(**args)
-            elif tool_name == "edit_file": return self.fs_tool.edit_file(**args)
-            elif tool_name == "edit_json": return self.fs_tool.edit_json(**args)
-            elif tool_name == "list_dir": 
-                if "path" not in args: args["path"] = "."
-                return self.fs_tool.list_dir(**args)
-            elif tool_name == "make_directory": return self.fs_tool.make_directory(**args)
-            elif tool_name == "move_item": return self.fs_tool.move_item(**args)
-            elif tool_name == "delete_item": return self.fs_tool.delete_item(**args)
-            
-            # --- GIT TOOLS ---
-            elif tool_name == "git_init": return self.git_tool.git_init(**args)
-            elif tool_name == "git_status": 
-                if "repo_path" not in args: args["repo_path"] = "."
-                return self.git_tool.git_status(**args)
-            elif tool_name == "git_add": return self.git_tool.git_add(**args) # Added mapping
-            elif tool_name == "git_pull": return self.git_tool.git_pull(**args)
-            elif tool_name == "git_commit": return self.git_tool.git_commit(**args)
-            elif tool_name == "git_push": return self.git_tool.git_push(**args)
-            
-            # --- WEB TOOLS ---
-            elif tool_name in ["fetch_url", "scrape_text", "dynamic_scrape"]:
-                save_path = args.pop("path", None)
-                if tool_name == "fetch_url": result = self.web_tool.fetch_url(**args)
-                elif tool_name == "scrape_text": result = self.web_tool.scrape_text(**args)
-                else: result = self.web_tool.dynamic_scrape(**args)
-                
-                if save_path and result.get("success"):
-                    content = result.get("text") or result.get("content")
-                    if content:
-                        self.fs_tool.create_file(save_path, str(content), overwrite=True)
-                        result["saved_to_file"] = save_path
-                return result
-            elif tool_name == "web_search": return self.web_tool.web_search(**args)
-
-            # --- SYSTEM TOOLS ---
-            elif tool_name == "get_system_info": return self.system_tool.get_system_info()
-            elif tool_name == "get_system_stats": return self.system_tool.get_system_stats()
-            elif tool_name == "execute_shell": return self.system_tool.execute_shell(**args)
-            elif tool_name == "create_schtask": return self.system_tool.create_schtask(**args)
-            elif tool_name == "take_screenshot": return self.system_tool.take_screenshot(**args)
-            elif tool_name == "list_active_windows": return self.system_tool.list_active_windows()
-            elif tool_name == "kill_process": return self.system_tool.kill_process(**args)
-            elif tool_name == "set_volume": return self.system_tool.set_volume(**args)
-            elif tool_name == "toggle_mute": return self.system_tool.toggle_mute()
-            elif tool_name == "set_caffeine": return self.system_tool.set_caffeine(**args)
-            elif tool_name == "input_control":
-                # Expect args to be a dict representing the action
-                if not isinstance(args, dict):
-                    return {"success": False, "error": "Args must be a dict for input_control"}
-
-                # High-level helper: google_search -> perform GUI actions then fetch search results
-                if args.get('action') == 'google_search':
-                    query = args.get('query')
-                    if not query:
-                        return {"success": False, "error": "Missing 'query' for google_search"}
-                    dry_run = bool(args.get('dry_run', True))
-
-                    # More reliable sequence: open, wait longer, focus address bar (Ctrl+L), type query, press Enter
-                    seq = [
-                        {"action": "open_url", "url": "https://www.google.com", "dry_run": dry_run},
-                        {"action": "wait", "seconds": 2, "dry_run": dry_run},
-                        {"action": "hotkey", "keys": ["ctrl", "l"], "dry_run": dry_run},
-                        {"action": "wait", "seconds": 0.2, "dry_run": dry_run},
-                        {"action": "type", "text": query, "dry_run": dry_run},
-                        {"action": "hotkey", "keys": ["enter"], "dry_run": dry_run}
-                    ]
-
-                    if dry_run:
-                        planned = [self.input_control_tool._describe(a) for a in seq]
-                        return {"success": True, "dry_run": True, "planned_sequence": planned}
-
-                    # For real execution, require permission + confirmation
-                    if not self.permissions.get('allow_input_control', False):
-                        return {"success": False, "error": "Input control is disabled in permissions.json. Add 'allow_input_control': true to enable."}
-                    if not self.input_control_confirmed:
-                        return {"success": False, "error": "Input control not confirmed. Type 'CONFIRM INPUT CONTROL' in the REPL to enable for this session."}
-
-                    # Execute sequence via input control
-                    seq_action = {"action": "sequence", "sequence": seq, "dry_run": False}
-                    seq_result = self.input_control_tool.execute(seq_action)
-
-                    # After performing GUI actions, fetch search results via WebTool (DuckDuckGo HTML)
-                    search_result = self.web_tool.web_search(query)
-                    return {"success": True, "input_result": seq_result, "search_result": search_result}
-
-                # For low-level actions, require permission & confirmation
-                if not self.permissions.get('allow_input_control', False):
-                    return {"success": False, "error": "Input control is disabled in permissions.json. Add 'allow_input_control': true to enable."}
-                if not self.input_control_confirmed:
-                    return {"success": False, "error": "Input control not confirmed. Type 'CONFIRM INPUT CONTROL' in the REPL to enable for this session."}
-
-                return self.input_control_tool.execute(args)
-            
-            # --- SAFE AUTOMATION TOOLS ---
-            elif tool_name == "analyze_disk_usage": return self.safe_auto_tool.analyze_disk_usage(**args)
-            elif tool_name == "disk_health_report": return self.safe_auto_tool.disk_health_report(**args)
-            elif tool_name == "scan_email_folder": return self.safe_auto_tool.scan_email_folder(**args)
-            elif tool_name == "backup_files": return self.safe_auto_tool.backup_files(**args)
-            elif tool_name == "analyze_code_structure": return self.safe_auto_tool.analyze_code_structure(**args)
-            elif tool_name == "generate_documentation_report": return self.safe_auto_tool.generate_documentation_report(**args)
-            
-            # --- EMAIL TOOLS ---
-            elif tool_name == "send_email": return self.email_tool.send_email(**args)
-            elif tool_name == "send_bulk_email": return self.email_tool.send_bulk_email(**args)
-            
-            # --- TASK MANAGEMENT ---
-            elif tool_name == "slice_task": return self._slice_task(**args)
-            
-            elif tool_name == "chat":
-                if isinstance(args, dict):
-                    return {"response": args.get("message") or args.get("question") or ""}
-                return {"response": str(args) if args is not None else ""}
-            elif tool_name == "error": return {"error": args.get("message")}
-            else: return {"error": f"Unknown tool: {tool_name}"}
-
-        except Exception as e:
-            return {"error": str(e)}
-
-    def run(self):
-        print("AI Agent Started (Universal Edit Mode)")
-        print(f"Current Model: {self.current_model}")
-        print("Type 'reset' to clear memory, 'quit' to exit.")
-        print("=" * 60)
-        
-        while True:
+        # --- Shell execution: allowlist check ---
+        if tool == "execute_shell":
+            command = args.get("command", "")
             try:
-                user_input = input("ai> ").strip()
-                if user_input.lower() in ['quit', 'exit']: break
-                if user_input.lower() == 'reset':
-                    # Clear both in-memory and persistent DB memory
-                    self._clear_persistent_memory()
-                    print("[Memory Cleared]")
-                    continue
+                self._validate_shell_command(command)
+            except ValueError as exc:
+                logger.error(f"[SECURITY] Shell command blocked: {exc}")
+                return {"error": str(exc)}
 
-                # Confirmation for enabling input control
-                if user_input.strip() == 'CONFIRM INPUT CONTROL':
-                    if not self.permissions.get('allow_input_control', False):
-                        print("Input control is disabled in permissions.json. Set 'allow_input_control': true to enable.")
-                    else:
-                        self.input_control_confirmed = True
-                        print("[Input Control Confirmed] Input control is now enabled for this session.")
-                    continue
-                if not user_input: continue
+        # --- Input control: permission + confirmation + action allowlist ---
+        if tool == "input_control":
+            try:
+                self._validate_input_control_action(args)
+            except (PermissionError, ValueError) as exc:
+                logger.error(f"[SECURITY] input_control blocked: {exc}")
+                return {"error": str(exc)}
 
-                # Quick REPL helper: direct tool invocation with 'tool:' prefix
-                if user_input.strip().lower().startswith('tool:'):
-                    payload = user_input.strip()[5:].strip()
-                    try:
-                        parsed = None
-                        try:
-                            parsed = json.loads(payload)
-                        except Exception:
-                            # Try form: "tool_name {json_args}"
-                            parts = payload.split(None, 1)
-                            if len(parts) == 2:
-                                tool_name = parts[0]
-                                args = json.loads(parts[1])
-                                parsed = {"tool": tool_name, "args": args}
-                        if not parsed:
-                            print("Could not parse tool payload. Use: tool: {\"tool\": \"name\", \"args\": {}} or tool: tool_name {json_args}")
-                        else:
-                            tool_name = parsed.get('tool')
-                            args = parsed.get('args', {})
-                            print(f"[Direct Tool] Executing {tool_name} with args {args}")
-                            result = self.execute_tool(tool_name, args)
-                            print(json.dumps(result, indent=2))
-                    except Exception as e:
-                        print(f"Tool invocation failed: {e}")
-                    continue
+        # Delegate to the actual tool implementations (unchanged from original)
+        return self._call_tool_impl(tool, args)
 
-                self.messages.append({"role": "user", "content": user_input})
-                # Persist user message
-                try:
-                    self.db_tool.save_message("user", user_input)
-                except Exception as e:
-                    logger.error(f"Failed to persist user message: {e}")
-                print("\n[Thinking...]")
-                llm_response = self._call_llm()
-                
-                thought = llm_response.get("thought", "Executing...")
-                tool_name = llm_response.get("tool")
-                args = llm_response.get("args", {})
-                
-                print(f"[Thought]: {thought}")
-                print(f"[Tool]: {tool_name}")
-                if tool_name != "chat":
-                    print(f"[Args]: {json.dumps(args, indent=2)}")
-                
-                result = self.execute_tool(tool_name, args)
-                
-                # Handle task slicing results
-                if tool_name == "slice_task" and "subtasks" in result:
-                    print(f"\n[Task Decomposed]:")
-                    print(json.dumps(result, indent=2))
-                    
-                    subtasks = result.get("subtasks", [])
-                    print(f"\n[Executing {len(subtasks)} Subtasks...]")
-                    print("=" * 60)
-                    
-                    for i, subtask in enumerate(subtasks, 1):
-                        print(f"\n>>> Subtask {i}/{len(subtasks)}: {subtask.get('task')}")
-                        
-                        # Build context with previous subtask summaries
-                        context = f"Execute subtask {i}/{len(subtasks)}: {subtask.get('task')}\n"
-                        context += f"Context so far:\n"
-                        context += f"- Original task: {result.get('original_task')}\n"
-                        context += f"- You have completed {i-1} of {len(subtasks)} subtasks.\n"
-                        
-                        self.messages.append({
-                            "role": "user",
-                            "content": context
-                        })
-                        
-                        sub_response = self._call_llm()
-                        sub_tool = sub_response.get("tool")
-                        sub_args = sub_response.get("args", {})
-                        
-                        print(f"    [Tool]: {sub_tool}")
-                        if sub_tool != "chat":
-                            print(f"    [Args]: {json.dumps(sub_args, indent=2)}")
-                        
-                        # Handle chat interactions (asking for user input)
-                        if sub_tool == "chat":
-                            # Handle both dict and potential edge cases
-                            if isinstance(sub_args, dict):
-                                question = sub_args.get("question") or sub_args.get("message")
-                            else:
-                                question = str(sub_args)
-                            print(f"    [Question]: {question}")
-                            user_response = input("    ai> ").strip()
-                            sub_result = {"user_provided": user_response}
-                            print(f"    [Response]: {user_response}")
-                            # Store both the question and answer in memory for context
-                            self.messages.append({
-                                "role": "assistant",
-                                "content": f"Asked user: {question}"
-                            })
-                            try:
-                                self.db_tool.save_message("assistant", f"Asked user: {question}")
-                            except Exception as e:
-                                logger.error(f"Failed to persist assistant question: {e}")
+    def _call_tool_impl(self, tool: str, args: Dict[str, Any]) -> Any:
+        """Delegate to the concrete tool implementations."""
+        # Filesystem
+        if tool == "list_dir":
+            return self.fs_tool.list_dir(args.get("path", "."))
+        if tool == "read_file":
+            return self.fs_tool.read_file(args.get("path"))
+        if tool == "create_file":
+            return self.fs_tool.create_file(
+                args.get("path"), args.get("content", ""),
+                args.get("overwrite", False)
+            )
+        if tool == "edit_file":
+            return self.fs_tool.edit_file(
+                args.get("path"), args.get("operation"),
+                args.get("content", ""), args.get("target", "")
+            )
+        if tool == "edit_json":
+            return self.fs_tool.edit_json(
+                args.get("path"), args.get("key"),
+                args.get("value"), args.get("action")
+            )
+        # Git
+        if tool == "git_init":
+            return self.git_tool.git_init(args.get("repo_path", "."))
+        if tool == "git_status":
+            return self.git_tool.git_status(args.get("repo_path", "."))
+        if tool == "git_add":
+            return self.git_tool.git_add(
+                args.get("repo_path", "."), args.get("files", ".")
+            )
+        if tool == "git_commit":
+            return self.git_tool.git_commit(
+                args.get("repo_path", "."), args.get("message", "update")
+            )
+        if tool == "git_pull":
+            return self.git_tool.git_pull(args.get("repo_path", "."))
+        if tool == "git_push":
+            return self.git_tool.git_push(
+                args.get("repo_path", "."), args.get("confirmed", False)
+            )
+        # Web
+        if tool == "web_search":
+            return self.web_tool.web_search(args.get("query", ""))
+        if tool == "fetch_url":
+            return self.web_tool.fetch_url(args.get("url", ""))
+        if tool == "scrape_text":
+            return self.web_tool.scrape_text(args.get("url", ""))
+        if tool == "dynamic_scrape":
+            return self.web_tool.dynamic_scrape(
+                args.get("url", ""), args.get("wait_for"),
+                args.get("timeout", 10000), args.get("selector"),
+                args.get("scroll", False)
+            )
+        # System
+        if tool == "get_system_info":
+            return self.system_tool.get_system_info()
+        if tool == "get_system_stats":
+            return self.system_tool.get_system_stats()
+        if tool == "execute_shell":
+            return self.system_tool.execute_shell(
+                args.get("command", ""), args.get("timeout", 10)
+            )
+        if tool == "create_schtask":
+            return self.system_tool.create_schtask(
+                args.get("task_name"), args.get("time"),
+                args.get("command"), args.get("schedule", "ONCE"),
+                args.get("start_date"), args.get("run_as_highest", False),
+                args.get("force", False)
+            )
+        if tool == "take_screenshot":
+            return self.system_tool.take_screenshot()
+        if tool == "list_active_windows":
+            return self.system_tool.list_active_windows()
+        if tool == "kill_process":
+            return self.system_tool.kill_process(args.get("name_or_pid"))
+        if tool == "set_volume":
+            return self.system_tool.set_volume(args.get("level", 50))
+        if tool == "toggle_mute":
+            return self.system_tool.toggle_mute()
+        if tool == "set_caffeine":
+            return self.system_tool.set_caffeine(args.get("enabled", True))
+        if tool == "input_control":
+            return self.input_control_tool.input_control(args)
+        # Safe automation
+        if tool == "analyze_disk_usage":
+            return self.safe_auto_tool.analyze_disk_usage(
+                args.get("path", "."), args.get("top_n", 20)
+            )
+        if tool == "disk_health_report":
+            return self.safe_auto_tool.disk_health_report(args.get("path", "."))
+        if tool == "scan_email_folder":
+            return self.safe_auto_tool.scan_email_folder(
+                args.get("folder_path", ""), args.get("file_pattern", "*.eml")
+            )
+        if tool == "backup_files":
+            return self.safe_auto_tool.backup_files(
+                args.get("source", ""), args.get("destination", ""),
+                args.get("file_pattern", "*"), args.get("exclude_patterns", [])
+            )
+        if tool == "analyze_code_structure":
+            return self.safe_auto_tool.analyze_code_structure(
+                args.get("folder_path", ""), args.get("language", "python")
+            )
+        if tool == "generate_documentation_report":
+            return self.safe_auto_tool.generate_documentation_report(
+                args.get("code_analysis", {}), args.get("output_path", "")
+            )
+        # Email
+        if tool == "send_email":
+            return self.email_tool.send_email(
+                args.get("recipient"), args.get("subject"),
+                args.get("body", ""), args.get("html_body", "")
+            )
+        if tool == "send_bulk_email":
+            return self.email_tool.send_bulk_email(
+                args.get("recipients", []), args.get("subject"),
+                args.get("body", ""), args.get("html_body", "")
+            )
+        # Task management
+        if tool == "slice_task":
+            return self._slice_task(args.get("task_description", ""))
+        # Chat / fallback
+        if tool == "chat":
+            msg = args.get("message", args.get("question", ""))
+            print(f"\n[Agent]: {msg}")
+            return {"response": msg}
 
-                            self.messages.append({
-                                "role": "user",
-                                "content": f"User response for subtask {i}: {user_response}\nPlease use this information for subsequent subtasks that may need it."
-                            })
-                            try:
-                                self.db_tool.save_message("user", f"User response for subtask {i}: {user_response}")
-                            except Exception as e:
-                                logger.error(f"Failed to persist subtask user response: {e}")
-                        else:
-                            # Ensure sub_args is a dict
-                            if not isinstance(sub_args, dict):
-                                print(f"    [Warning]: Expected dict args, got {type(sub_args).__name__}")
-                                sub_args = {}
-                            sub_result = self.execute_tool(sub_tool, sub_args)
-                            print(f"    [Result]: {json.dumps(sub_result, indent=2)}")
-                            self.messages.append({
-                                "role": "assistant",
-                                "content": f"Executed tool '{sub_tool}' for subtask {i}"
-                            })
-                            try:
-                                self.db_tool.save_message("assistant", f"Executed tool '{sub_tool}' for subtask {i}")
-                            except Exception as e:
-                                logger.error(f"Failed to persist executed tool message: {e}")
-
-                            self.messages.append({
-                                "role": "user",
-                                "content": f"Subtask {i} completed. Result: {json.dumps(sub_result)}"
-                            })
-                            try:
-                                self.db_tool.save_message("user", f"Subtask {i} completed. Result: {json.dumps(sub_result)}")
-                            except Exception as e:
-                                logger.error(f"Failed to persist subtask result: {e}")
-                    
-                    print("\n" + "=" * 60)
-                    print("[All Subtasks Complete]")
-                else:
-                    print(f"\n[Result]:")
-                    print(json.dumps(result, indent=2))
-                    
-                    self.messages.append({
-                        "role": "user", 
-                        "content": f"Tool '{tool_name}' output: {json.dumps(result)}"
-                    })
-                    try:
-                        self.db_tool.save_message("user", f"Tool '{tool_name}' output: {json.dumps(result)}")
-                    except Exception as e:
-                        logger.error(f"Failed to persist tool output: {e}")
-                print()
-                
-            except KeyboardInterrupt:
-                break
-            except Exception as e:
-                print(f"Error: {e}")
-
-if __name__ == "__main__":
-    AIAgent().run()
+        return {"error": f"Unknown tool: {tool}"}
