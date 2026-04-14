@@ -55,6 +55,25 @@ file_handler.setFormatter(formatter)
 logger.addHandler(file_handler)
 
 
+def _safe_path(base_dir: Path, user_path: str) -> Path:
+    """Resolve user_path relative to base_dir and raise ValueError if it escapes."""
+    resolved = (base_dir / Path(user_path).name).resolve()
+    base_resolved = base_dir.resolve()
+    if not str(resolved).startswith(str(base_resolved)):
+        raise ValueError(f"Path traversal detected: {user_path!r} escapes {base_resolved}")
+    return resolved
+
+
+def _safe_absolute_path(allowed_base_dirs, user_path: str) -> Path:
+    """Resolve an absolute or relative user_path and verify it is under one of the allowed base dirs."""
+    resolved = Path(os.path.realpath(user_path))
+    for base in allowed_base_dirs:
+        base_resolved = Path(os.path.realpath(str(base)))
+        if str(resolved).startswith(str(base_resolved)):
+            return resolved
+    raise ValueError(f"Path traversal detected: {user_path!r} is not under any allowed directory")
+
+
 class JoyRemote:
     """Telegram-based remote interface for AIAgent"""
 
@@ -66,14 +85,22 @@ class JoyRemote:
         self.last_screenshot_files: Dict[int, str] = {}
         
         # Telegram config
-        self.telegram_token = self.permissions.get("telegram_token", "")
+        self.telegram_token = os.environ.get("TELEGRAM_TOKEN") or self.permissions.get("telegram_token", "")
         self.allowed_user_ids = set(self.permissions.get("allowed_user_ids", []))
         self.downloads_path = Path(self.permissions.get("downloads_path", "Downloads"))
         self.downloads_path.mkdir(exist_ok=True)
+
+        # Allowed base directories for path traversal checks
+        raw_bases = self.permissions.get("allowed_base_dirs", [])
+        self._allowed_base_dirs = [Path(os.path.realpath(str(p))) for p in raw_bases] if raw_bases else [self.downloads_path.resolve()]
+        # Always include downloads_path as an allowed base
+        dl_resolved = self.downloads_path.resolve()
+        if dl_resolved not in self._allowed_base_dirs:
+            self._allowed_base_dirs.append(dl_resolved)
         
         if not self.telegram_token:
-            logger.error("❌ No telegram_token in permissions.json. Bot cannot start.")
-            raise ValueError("Missing telegram_token in permissions.json")
+            logger.error("❌ No telegram_token in permissions.json or TELEGRAM_TOKEN env var. Bot cannot start.")
+            raise ValueError("Missing telegram_token")
         
         if not self.allowed_user_ids:
             logger.warning("⚠️  No allowed_user_ids in permissions.json. No users can access the bot.")
@@ -231,7 +258,13 @@ Simply type any request and Joy will process it intelligently!
             if result.get("success"):
                 screenshot_path = result.get("screenshot_path")
                 if screenshot_path and os.path.exists(screenshot_path):
-                    with open(screenshot_path, 'rb') as photo:
+                    try:
+                        safe_path = _safe_absolute_path(self._allowed_base_dirs, screenshot_path)
+                    except ValueError:
+                        await update.message.reply_text("❌ Screenshot path is outside allowed directories")
+                        logger.warning(f"Path traversal blocked for screenshot_path: {screenshot_path}")
+                        return
+                    with open(safe_path, 'rb') as photo:
                         await update.message.reply_photo(photo, caption="📸 Screenshot captured")
                     logger.info(f"Screenshot sent to user {user_id}")
                 else:
@@ -295,8 +328,13 @@ Simply type any request and Joy will process it intelligently!
             result = self.agent.execute_tool("read_file", {"path": file_path})
             
             if result.get("success"):
-                # Save to temp file and send
-                temp_path = self.downloads_path / Path(file_path).name
+                # Save to temp file inside downloads_path only (safe_path guards traversal)
+                try:
+                    temp_path = _safe_path(self.downloads_path, Path(file_path).name)
+                except ValueError:
+                    await update.message.reply_text("❌ Invalid file path", parse_mode="Markdown")
+                    logger.warning(f"Path traversal blocked for download temp_path: {file_path}")
+                    return
                 with open(temp_path, 'w') as f:
                     f.write(result.get("content", ""))
                 
@@ -329,7 +367,13 @@ Simply type any request and Joy will process it intelligently!
             # Download file
             file = await context.bot.get_file(file_obj.file_id)
             filename = getattr(file_obj, 'file_name', f"file_{datetime.now().timestamp()}")
-            file_path = self.downloads_path / filename
+            # Guard against traversal in the filename provided by the sender
+            try:
+                file_path = _safe_path(self.downloads_path, filename)
+            except ValueError:
+                await update.message.reply_text("❌ Invalid filename", parse_mode="Markdown")
+                logger.warning(f"Path traversal blocked for uploaded filename: {filename}")
+                return
             
             await file.download_to_drive(file_path)
             
@@ -395,9 +439,15 @@ Simply type any request and Joy will process it intelligently!
                 if isinstance(shot_result, dict) and shot_result.get("screenshot_path"):
                     shot_path = shot_result.get("screenshot_path")
                     if os.path.exists(shot_path):
-                        with open(shot_path, "rb") as photo:
+                        try:
+                            safe_shot_path = _safe_absolute_path(self._allowed_base_dirs, shot_path)
+                        except ValueError:
+                            await update.message.reply_text("❌ Screenshot path is outside allowed directories", parse_mode="Markdown")
+                            logger.warning(f"Path traversal blocked for shot_path: {shot_path}")
+                            return
+                        with open(safe_shot_path, "rb") as photo:
                             await update.message.reply_photo(photo, caption="📸 Google Drive Recents")
-                        self.last_screenshot_files[user_id] = shot_path
+                        self.last_screenshot_files[user_id] = str(safe_shot_path)
                         return
                 await update.message.reply_text("❌ Failed to capture screenshot after navigation.", parse_mode="Markdown")
                 return
@@ -414,7 +464,13 @@ Simply type any request and Joy will process it intelligently!
             if "preview" in msg_lower and ("it" in msg_lower or "screenshot" in msg_lower):
                 last_shot = self.last_screenshot_files.get(user_id)
                 if last_shot and os.path.exists(last_shot):
-                    with open(last_shot, "rb") as photo:
+                    try:
+                        safe_last_shot = _safe_absolute_path(self._allowed_base_dirs, last_shot)
+                    except ValueError:
+                        await update.message.reply_text("❌ Screenshot path is outside allowed directories", parse_mode="Markdown")
+                        logger.warning(f"Path traversal blocked for last_shot: {last_shot}")
+                        return
+                    with open(safe_last_shot, "rb") as photo:
                         await update.message.reply_photo(photo, caption="📸 Screenshot preview")
                 else:
                     await update.message.reply_text("❌ I don't have a recent screenshot to preview.", parse_mode="Markdown")
@@ -425,7 +481,7 @@ Simply type any request and Joy will process it intelligently!
             if "txt" in msg_lower and "first" in msg_lower and " in " in msg_lower:
                 import re
                 m = re.search(r"first\s+.*?\.txt.*?\s+in\s+(.+)$", msg_lower)
-                dir_part = m.group(1).strip(" .\"") if m else None
+                dir_part = m.group(1).strip(" .\"'") if m else None
                 if dir_part:
                     # Normalize downloads keyword
                     if dir_part in ["downloads", "download"]:
@@ -435,6 +491,13 @@ Simply type any request and Joy will process it intelligently!
                     if not target_dir.is_absolute():
                         # Try to resolve relative path under allowed downloads path
                         target_dir = (self.downloads_path / target_dir).resolve()
+                    # Validate target_dir is under an allowed base
+                    try:
+                        _safe_absolute_path(self._allowed_base_dirs, str(target_dir))
+                    except ValueError:
+                        await update.message.reply_text("❌ Directory is outside allowed paths.", parse_mode="Markdown")
+                        logger.warning(f"Path traversal blocked for target_dir: {target_dir}")
+                        return
                     list_result = await loop.run_in_executor(
                         None,
                         self.agent.execute_tool,
@@ -450,9 +513,16 @@ Simply type any request and Joy will process it intelligently!
                         await update.message.reply_text("❌ No .txt files found in that folder.", parse_mode="Markdown")
                         return
                     file_path = str(Path(list_result.get("path", str(target_dir))) / txt_item["name"])
-                    with open(file_path, "rb") as doc:
+                    # Validate the resolved file path
+                    try:
+                        safe_file_path = _safe_absolute_path(self._allowed_base_dirs, file_path)
+                    except ValueError:
+                        await update.message.reply_text("❌ File path is outside allowed directories.", parse_mode="Markdown")
+                        logger.warning(f"Path traversal blocked for file_path: {file_path}")
+                        return
+                    with open(safe_file_path, "rb") as doc:
                         await update.message.reply_document(doc)
-                    self.last_sent_files[user_id] = file_path
+                    self.last_sent_files[user_id] = str(safe_file_path)
                     await update.message.reply_text("✅ File sent.", parse_mode="Markdown")
                     return
 
@@ -465,9 +535,14 @@ Simply type any request and Joy will process it intelligently!
                 wants_file = any(k in lower_msg for k in ["send", "file", "download", "attach"])
                 if not wants_file:
                     return False
-                with open(file_path, "rb") as doc:
+                try:
+                    safe_fp = _safe_absolute_path(self._allowed_base_dirs, file_path)
+                except ValueError:
+                    logger.warning(f"Path traversal blocked in send_file_if_requested: {file_path}")
+                    return False
+                with open(safe_fp, "rb") as doc:
                     await update.message.reply_document(doc)
-                self.last_sent_files[user_id] = file_path
+                self.last_sent_files[user_id] = str(safe_fp)
                 return True
 
             async def execute_and_respond(tool_name: str, args: Dict[str, Any], silent: bool = False) -> Dict[str, Any]:
@@ -500,9 +575,15 @@ Simply type any request and Joy will process it intelligently!
                 if tool_name == "take_screenshot" and isinstance(result, dict):
                     shot_path = result.get("screenshot_path")
                     if shot_path and os.path.exists(shot_path):
-                        with open(shot_path, "rb") as photo:
+                        try:
+                            safe_shot = _safe_absolute_path(self._allowed_base_dirs, shot_path)
+                        except ValueError:
+                            logger.warning(f"Path traversal blocked for shot_path in execute_and_respond: {shot_path}")
+                            await update.message.reply_text("❌ Screenshot path is outside allowed directories", parse_mode="Markdown")
+                            return result
+                        with open(safe_shot, "rb") as photo:
                             await update.message.reply_photo(photo, caption="📸 Screenshot")
-                        self.last_screenshot_files[user_id] = shot_path
+                        self.last_screenshot_files[user_id] = str(safe_shot)
                         if not silent:
                             await update.message.reply_text("✅ Screenshot sent.", parse_mode="Markdown")
                         return result
