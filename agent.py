@@ -219,7 +219,7 @@ RULES:
 
     def _load_permissions(self) -> Dict[str, Any]:
         try:
-            with open("permissions.json", "r") as f:
+            with open("permissions.json", "r", encoding="utf-8") as f:
                 return json.load(f)
         except FileNotFoundError:
             return {}
@@ -235,7 +235,7 @@ RULES:
     def _slice_task(self, task_description: str) -> Dict[str, Any]:
         """Break down a complex task into subtasks with model cycling on rate limit"""
         from google.genai  import types
-        client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
+        client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
         
         attempt = 0
         max_retries = len(self.AVAILABLE_MODELS)
@@ -292,7 +292,7 @@ Task: {task_description}"""
     def _call_llm(self) -> Dict[str, Any]:
         from google.genai import types
         """Call LLM with system instructions and formatted history, with model cycling on rate limit"""
-        client = genai.Client(api_key="AIzaSyBWtjDW4tu0cwV1FWquuC0dmzz_YdCNRNw")
+        client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
         
         max_retries = len(self.AVAILABLE_MODELS)
         attempt = 0
