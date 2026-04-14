@@ -1,8 +1,7 @@
 {
   "allowed_base_dirs": [
     "C:\\Users\\berid\\Downloads",
-    "C:\\coding\\JOY_X",
-    "C:\\"
+    "C:\\coding\\JOY_X"
   ],
   "max_file_size_kb": 1024,
   "allowed_git_repos": [
@@ -31,10 +30,10 @@
     "smtp_server": "smtp.gmail.com",
     "smtp_port": 587,
     "sender_email": "beridayan2008@gmail.com",
-    "sender_password": "lbhm sfxb qwbi frlx",
+    "sender_password": "${SMTP_SENDER_PASSWORD}",
     "sender_name": "AI Agent"
   },
-  "telegram_token": "8120943169:AAF7dQxxfPNPFn1ofyUmM-carK3duOXOroE",
+  "telegram_token": "${TELEGRAM_BOT_TOKEN}",
   "allowed_user_ids": [8368244441],
   "downloads_path": "C:\\Users\\berid\\Downloads"
 }
