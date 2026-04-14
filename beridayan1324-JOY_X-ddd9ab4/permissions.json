@@ -1,0 +1,16 @@
+{
+  "allowed_users": [],
+  "admin_users": [],
+  "telegram_token": "",
+  "permissions": {
+    "file_system": true,
+    "git": true,
+    "web": true,
+    "system": true,
+    "email": true,
+    "input_control": false
+  },
+  "allowed_dirs": [],
+  "screenshot_dir": "screenshots",
+  "temp_dir": "temp"
+}
