@@ -76,9 +76,12 @@ class SystemTool:
             m = re.search(r"https?://\S+", command)
             if m:
                 url = m.group(0)
+                # Security: only allow http:// and https:// URLs, reject file:// and other schemes
+                if not url.lower().startswith(("http://", "https://")):
+                    return {"success": False, "error": "Only http:// and https:// URLs are allowed"}
                 try:
-                    # Open URL in default browser
-                    os.startfile(url)
+                    import webbrowser
+                    webbrowser.open(url)
                     return {"success": True, "return_code": 0, "stdout": f"Opened URL in default browser: {url}", "stderr": ""}
                 except Exception as e:
                     return {"success": False, "error": str(e)}
